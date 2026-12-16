@@ -1,6 +1,6 @@
 services:
   messer-swipe:
-    image: ghcr.io/jakobbjelver/messer-swipe:latest
+    image: ghcr.io/npontious/swiparr:latest
     container_name: messer-swipe
     restart: unless-stopped
     environment:
