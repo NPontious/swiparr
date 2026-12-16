@@ -1,6 +1,6 @@
 import { eq, and, isNull } from "drizzle-orm";
 import { db, likes, hiddens, sessions, sessionMembers } from "@/lib/db";
-import { SessionData, Filters } from "@/types";
+import { SessionData, Filters, SourceFilter } from "@/types";
 import { MediaItem } from "@/types/media";
 import { shuffleWithSeed } from "@/lib/utils";
 import { getMediaProvider } from "@/lib/providers/factory";
@@ -8,11 +8,12 @@ import { ProviderType } from "@/lib/providers/types";
 import { AuthService } from "./auth-service";
 import { ConfigService } from "./config-service";
 import { deckCache, deckFiltersKey, filtersFingerprint } from "./deck-cache";
-import { HybridDeckService } from "./hybrid-deck-service";
+import { HybridDeckService, normalizeTmdbDiscoveryItems } from "./hybrid-deck-service";
 import { logger } from "@/lib/logger";
 import { getRuntimeConfig, getEffectiveCapabilities } from "@/lib/runtime-config";
 import { detailsIdFor, resolveItemSource } from "@/lib/providers/item-source";
 import { deckFetchKinds, deckModeOf, withDeckDefaults } from "@/lib/deck-mode";
+import { resolveEffectiveSourceMode } from "@/lib/filters";
 import { canServeContinuation, EPISODE_SHOW_LIMIT, episodeFetchLimit, excludeSwiped, orderEpisodes, seriesIdsFromNextUp, slicePage } from "@/lib/continue-deck";
 import { mapWithConcurrency } from "@/lib/concurrency";
 
@@ -85,21 +86,21 @@ export class MediaService {
         : null;
 
     const { watchProviders, watchRegion } = await this.resolveWatchProviders(session, sessionFilters, auth, activeProviderName);
-    const hybrid = this.isHybridActive(activeProviderName, watchProviders);
-    const defaultSort = activeProviderName === ProviderType.TMDB ? "Popular" : "Trending";
+    const hybridCapable = this.isHybridCapable(activeProviderName);
+    const sourceMode = resolveEffectiveSourceMode(hybridCapable, sessionFilters, watchProviders);
 
     // 3. Handle Search
     if (searchTerm) {
-      const results = await provider.getItems({ 
-        kinds: sessionFilters?.kinds,
-        started: sessionFilters?.started,
-        searchTerm, 
-        libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
+      return this.searchItems({
+        sourceMode,
+        provider,
+        auth,
+        sessionFilters,
+        includedLibraries,
         watchProviders,
         watchRegion,
-        limit: 20 
-      }, auth);
-      return { items: results, hasMore: false };
+        searchTerm,
+      });
     }
 
     // 4. Continuation decks answer "what am I in the middle of" rather than
@@ -107,16 +108,83 @@ export class MediaService {
     // session/solo split: the provider's own next-up is the whole deck.
     const deckMode = deckModeOf(sessionFilters);
     if (deckMode === "continue" || deckMode === "episodes") {
+      if (sourceMode === "tmdb") {
+        return { items: [], hasMore: false };
+      }
       const seed = session.sessionCode || session.user?.Id || "solo";
       return this.getContinuationItems(sessionFilters, auth, provider, excludeIds, page, limit, deckMode, seed);
     }
 
     // 5. Handle Session vs Solo Mode
     if (session.sessionCode) {
-      return this.getSessionItems(session.sessionCode, sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, hybrid);
+      return this.getSessionItems(session.sessionCode, sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, sourceMode);
     } else {
-      return this.getSoloItems(sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, hybrid);
+      return this.getSoloItems(sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, sourceMode);
     }
+  }
+
+  private static async searchItems(options: {
+    sourceMode: SourceFilter;
+    provider: any;
+    auth: any;
+    sessionFilters: Filters | null;
+    includedLibraries: string[];
+    watchProviders: string[] | undefined;
+    watchRegion: string;
+    searchTerm: string;
+  }): Promise<{ items: MediaItem[]; hasMore: boolean }> {
+    const {
+      sourceMode,
+      provider,
+      auth,
+      sessionFilters,
+      includedLibraries,
+      watchProviders,
+      watchRegion,
+      searchTerm,
+    } = options;
+
+    const searchLibrary = () =>
+      provider.getItems({
+        kinds: sessionFilters?.kinds,
+        started: sessionFilters?.started,
+        searchTerm,
+        libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
+        watchProviders,
+        watchRegion,
+        limit: 20,
+      }, auth);
+
+    const searchTmdb = () =>
+      getMediaProvider(ProviderType.TMDB).getItems({
+        kinds: deckFetchKinds(sessionFilters),
+        searchTerm,
+        watchProviders,
+        watchRegion,
+        limit: 20,
+      }, auth);
+
+    if (sourceMode === "tmdb") {
+      return { items: normalizeTmdbDiscoveryItems(await searchTmdb()), hasMore: false };
+    }
+
+    if (sourceMode === "both") {
+      const [libraryResults, tmdbResults] = await Promise.all([
+        searchLibrary(),
+        searchTmdb().catch((err: unknown) => {
+          logger.error("Error searching TMDB for hybrid search:", err);
+          return [] as MediaItem[];
+        }),
+      ]);
+      const merged = HybridDeckService.mergeCatalogItems(
+        libraryResults,
+        tmdbResults.map((item: MediaItem) => ({ item, serviceIds: new Set<string>() })),
+        new Map(),
+      );
+      return { items: merged.slice(0, 20), hasMore: false };
+    }
+
+    return { items: await searchLibrary(), hasMore: false };
   }
 
   /**
@@ -190,17 +258,20 @@ export class MediaService {
   }
 
   /**
-   * Hybrid deck = library provider (Jellyfin) + TMDB streaming catalogs.
-   * Capable when the instance has a TMDB token; active once the user/session
-   * has at least one streaming service selected.
+   * Hybrid deck = library provider (Jellyfin) + TMDB streaming/discover catalogs.
+   * Capable when the instance has a TMDB token.
    */
   private static isHybridCapable(providerName: string): boolean {
     return providerName === ProviderType.JELLYFIN
       && getEffectiveCapabilities(ProviderType.JELLYFIN).hasStreamingSettings;
   }
 
-  private static isHybridActive(providerName: string, watchProviders: string[] | undefined): boolean {
-    return this.isHybridCapable(providerName) && !!watchProviders?.length;
+  private static async attachFirstBlurDataUrl(items: MediaItem[], auth: any, fallbackProvider: any): Promise<void> {
+    if (items.length === 0) return;
+    const first = items[0];
+    const { providerType } = resolveItemSource(first.Id, auth.provider);
+    const blurProvider = providerType === auth.provider ? fallbackProvider : getMediaProvider(providerType);
+    first.BlurDataURL = await blurProvider.getBlurDataUrl(detailsIdFor(first.Id, providerType), "Primary", auth);
   }
 
   private static async resolveWatchProviders(session: SessionData, sessionFilters: Filters | null, auth: any, activeProviderName: string) {
@@ -247,13 +318,14 @@ export class MediaService {
     return { watchProviders, watchRegion };
   }
 
-  private static async getSessionItems(sessionCode: string, sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, hybrid: boolean = false) {
-    const sortBy = sessionFilters?.sortBy || (auth.provider === ProviderType.TMDB ? "Popular" : "Trending");
+  private static async getSessionItems(sessionCode: string, sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, sourceMode: SourceFilter = "library") {
+    const effectiveIsTmdb = auth.provider === ProviderType.TMDB || sourceMode === "tmdb";
+    const sortBy = sessionFilters?.sortBy || (effectiveIsTmdb ? "Popular" : "Trending");
 
     // Handle deterministic Random sort for group sessions.
     // Hybrid decks always take this path: merging two backends with
     // incompatible pagination only works on a full, seeded-shuffled deck.
-    if (sortBy === "Random" || hybrid) {
+    if (sortBy === "Random" || sourceMode === "both") {
       const currentSession = await db.query.sessions.findFirst({
         where: eq(sessions.code, sessionCode)
       });
@@ -274,11 +346,12 @@ export class MediaService {
         watchRegion,
         page,
         limit,
-        hybrid
+        sourceMode
       );
     }
 
-    const isTmdb = auth.provider === ProviderType.TMDB;
+    const deckProvider = sourceMode === "tmdb" ? getMediaProvider(ProviderType.TMDB) : provider;
+    const isTmdb = effectiveIsTmdb;
     const baseFetchLimit = isTmdb ? 20 : Math.max(limit * 2, 40);
     const maxFetchLimit = isTmdb ? 20 : 200;
     const maxAttempts = isTmdb ? 1 : 4;
@@ -305,10 +378,10 @@ export class MediaService {
           provider: auth.provider,
         });
       }
-      fetchedItems = await provider.getItems({
-        kinds: sessionFilters?.kinds,
+      const rawFetched = await deckProvider.getItems({
+        kinds: sourceMode === "tmdb" ? deckFetchKinds(sessionFilters) : sessionFilters?.kinds,
         started: sessionFilters?.started,
-        libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
+        libraries: sourceMode === "tmdb" ? undefined : (includedLibraries.length > 0 ? includedLibraries : undefined),
         genres: sessionFilters?.genres,
         excludedGenres: sessionFilters?.excludedGenres,
         years: (sessionFilters?.yearRange && sessionFilters.yearRange[0] !== undefined && sessionFilters.yearRange[1] !== undefined) ? Array.from({ length: sessionFilters.yearRange[1] - sessionFilters.yearRange[0] + 1 }, (_, i) => sessionFilters.yearRange![0] + i) : undefined,
@@ -326,6 +399,7 @@ export class MediaService {
         limit: requestLimit,
         offset: effectiveOffset + scanOffset,
       }, auth);
+      fetchedItems = sourceMode === "tmdb" ? normalizeTmdbDiscoveryItems(rawFetched) : rawFetched;
 
       if (fetchedItems.length === 0) {
         exhausted = true;
@@ -374,9 +448,7 @@ export class MediaService {
     
     const slicedItems = items.slice(0, limit);
 
-    if (slicedItems.length > 0) {
-      slicedItems[0].BlurDataURL = await provider.getBlurDataUrl(slicedItems[0].Id, "Primary", auth);
-    }
+    await this.attachFirstBlurDataUrl(slicedItems, auth, deckProvider);
 
     const providerPageSize = isTmdb ? 20 : Math.min(baseFetchLimit * (2 ** Math.max(attempts - 1, 0)), maxFetchLimit);
     if (hasExclusionFilters) {
@@ -405,11 +477,15 @@ export class MediaService {
     watchRegion: string,
     page: number,
     limit: number,
-    hybrid: boolean = false
+    sourceMode: SourceFilter = "library"
   ): Promise<{ items: MediaItem[]; hasMore: boolean }> {
     const randomSeed = scope.seed;
     // Hybrid decks must not collide with pure-provider cache entries
-    const cacheProvider = hybrid ? "hybrid" : auth.provider;
+    const cacheProvider = sourceMode === "both"
+      ? "hybrid"
+      : sourceMode === "tmdb"
+        ? "hybrid-tmdb"
+        : auth.provider;
 
     // The deck shape (kinds/deckMode/showUnit/status/started/sortBy) is part of the
     // key: without it, switching Movies → Shows inside the 20-minute TTL served the
@@ -445,7 +521,7 @@ export class MediaService {
         sessionFilters,
         watchProviders,
         watchRegion,
-        hybrid
+        sourceMode
       );
 
       // Filter out any undefined/null items
@@ -495,12 +571,7 @@ export class MediaService {
     }
 
     // Load blur data for first item (hybrid decks mix tmdb:-prefixed ids)
-    if (result.items.length > 0) {
-      const first = result.items[0];
-      const { providerType } = resolveItemSource(first.Id, auth.provider);
-      const blurProvider = providerType === auth.provider ? provider : getMediaProvider(providerType);
-      first.BlurDataURL = await blurProvider.getBlurDataUrl(detailsIdFor(first.Id, providerType), "Primary", auth);
-    }
+    await this.attachFirstBlurDataUrl(result.items, auth, provider);
 
     return {
       items: result.items,
@@ -515,18 +586,19 @@ export class MediaService {
     sessionFilters: Filters | null,
     watchProviders: string[] | undefined,
     watchRegion: string,
-    hybrid: boolean = false
+    sourceMode: SourceFilter = "library"
   ): Promise<MediaItem[]> {
     const providerName = auth.provider as ProviderType;
     const allItems: MediaItem[] = [];
 
-    if (hybrid) {
+    if (sourceMode === "both" || sourceMode === "tmdb") {
       return HybridDeckService.fetchAllHybridItems({
         tmdbProvider: getMediaProvider(ProviderType.TMDB),
         auth,
         sessionFilters,
         watchProviders: watchProviders || [],
         watchRegion,
+        skipLibrary: sourceMode === "tmdb",
         fetchLibraryItems: () =>
           this.fetchAllJellyfinEmbyItems(provider, auth, includedLibraries, sessionFilters, undefined, watchRegion),
       });
@@ -756,10 +828,13 @@ export class MediaService {
     return allItems;
   }
 
-  private static async getSoloItems(sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, hybrid: boolean = false) {
-    // Hybrid solo decks use the deterministic path with a stable per-user
-    // scope: the deck order stays consistent across reloads and pagination.
-    if (hybrid) {
+  private static async getSoloItems(sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, sourceMode: SourceFilter = "library") {
+    const effectiveIsTmdb = auth.provider === ProviderType.TMDB || sourceMode === "tmdb";
+    const sortBy = sessionFilters?.sortBy || (effectiveIsTmdb ? "Popular" : "Trending");
+
+    // Hybrid solo decks (or TMDB-discover random shuffle) use the deterministic
+    // path with a stable per-user scope: the deck order stays consistent across reloads and pagination.
+    if (sourceMode === "both" || (sourceMode === "tmdb" && sortBy === "Random")) {
       const soloScope = `solo:${auth.userId || "user"}`;
       return this.getDeterministicRandomItems(
         { cacheKey: soloScope, seed: soloScope },
@@ -772,7 +847,7 @@ export class MediaService {
         watchRegion,
         page,
         limit,
-        true
+        sourceMode
       );
     }
 
@@ -789,7 +864,8 @@ export class MediaService {
       sessionFilters.officialRatings?.length
     )) ? Math.max(limit * 4, 100) : limit;
 
-    const isTmdb = auth.provider === ProviderType.TMDB;
+    const deckProvider = sourceMode === "tmdb" ? getMediaProvider(ProviderType.TMDB) : provider;
+    const isTmdb = effectiveIsTmdb;
     const baseFetchLimit = isTmdb ? 20 : fetchLimit;
     const maxFetchLimit = isTmdb ? 20 : 200;
     const maxAttempts = isTmdb ? 1 : 4;
@@ -816,10 +892,10 @@ export class MediaService {
           provider: auth.provider,
         });
       }
-      fetchedItems = await provider.getItems({
-        kinds: sessionFilters?.kinds,
+      const rawFetched = await deckProvider.getItems({
+        kinds: sourceMode === "tmdb" ? deckFetchKinds(sessionFilters) : sessionFilters?.kinds,
         started: sessionFilters?.started,
-        libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
+        libraries: sourceMode === "tmdb" ? undefined : (includedLibraries.length > 0 ? includedLibraries : undefined),
         genres: sessionFilters?.genres,
         excludedGenres: sessionFilters?.excludedGenres,
         years: soloYears,
@@ -829,7 +905,7 @@ export class MediaService {
         runtimeRange: sessionFilters?.runtimeRange,
         watchProviders,
         watchRegion,
-        sortBy: sessionFilters?.sortBy || (auth.provider === ProviderType.TMDB ? "Popular" : "Trending"),
+        sortBy,
         themes: sessionFilters?.themes,
         excludedThemes: sessionFilters?.excludedThemes,
         tmdbLanguages: sessionFilters?.tmdbLanguages,
@@ -837,6 +913,7 @@ export class MediaService {
         limit: requestLimit,
         offset: effectiveOffset + scanOffset
       }, auth);
+      fetchedItems = sourceMode === "tmdb" ? normalizeTmdbDiscoveryItems(rawFetched) : rawFetched;
       
       if (fetchedItems.length === 0) {
         exhausted = true;
@@ -885,9 +962,7 @@ export class MediaService {
     
     const slicedItems = items.slice(0, limit);
 
-    if (slicedItems.length > 0) {
-      slicedItems[0].BlurDataURL = await provider.getBlurDataUrl(slicedItems[0].Id, "Primary", auth);
-    }
+    await this.attachFirstBlurDataUrl(slicedItems, auth, deckProvider);
 
     const providerPageSize = isTmdb ? 20 : Math.min(baseFetchLimit * (2 ** Math.max(attempts - 1, 0)), maxFetchLimit);
     if (hasExclusionFilters) {

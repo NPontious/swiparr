@@ -1,15 +1,44 @@
 import { Filters } from "@/types";
 import { MediaItem, WatchProvider } from "@/types/media";
 import { HYBRID_MONETIZATION_TYPES, HYBRID_TMDB_MAX_PAGES_PER_PROVIDER } from "@/lib/constants";
-import { toHybridStreamingId, getTmdbProviderId } from "@/lib/providers/item-source";
+import { deckFetchKinds } from "@/lib/deck-mode";
+import { itemKind } from "@/lib/media-kind";
+import {
+  getTmdbProviderId,
+  isTmdbSourcedId,
+  stripTypedPrefix,
+  toStreamingId,
+} from "@/lib/providers/item-source";
 import { logger } from "@/lib/logger";
+
+export interface StreamingCatalogEntry {
+  item: MediaItem;
+  serviceIds: Set<string>;
+}
+
+/**
+ * Ensures TMDB-sourced discovery items carry typed `tmdb:<kind>:<id>` ids and
+ * `InLibrary: false` so routes and UI badges treat them consistently.
+ */
+export function normalizeTmdbDiscoveryItems(items: MediaItem[]): MediaItem[] {
+  return items.map((item) => {
+    const kind = itemKind(item);
+    const bareId = stripTypedPrefix(item.Id);
+    const typedId = isTmdbSourcedId(item.Id) ? item.Id : toStreamingId(kind, bareId);
+    return {
+      ...item,
+      Id: typedId,
+      InLibrary: false,
+    };
+  });
+}
 
 /**
  * Builds the merged deck for hybrid mode: the user's library (Jellyfin)
- * plus movies streamable on the selected services (TMDB discover).
+ * plus movies/shows streamable on the selected services or general TMDB discover.
  *
- * Titles present in both worlds are deduped by TMDB id (falling back to
- * normalized title + year) - the library card wins and inherits the
+ * Titles present in both worlds are deduped by kind + TMDB id (falling back to
+ * kind + normalized title + year) - the library card wins and inherits the
  * streaming availability so it can be badged with all sources.
  */
 export class HybridDeckService {
@@ -19,79 +48,138 @@ export class HybridDeckService {
     sessionFilters: Filters | null;
     watchProviders: string[];
     watchRegion: string;
-    fetchLibraryItems: () => Promise<MediaItem[]>;
+    fetchLibraryItems?: () => Promise<MediaItem[]>;
+    skipLibrary?: boolean;
   }): Promise<MediaItem[]> {
-    const { tmdbProvider, auth, sessionFilters, watchProviders, watchRegion, fetchLibraryItems } = options;
+    const {
+      tmdbProvider,
+      auth,
+      sessionFilters,
+      watchProviders,
+      watchRegion,
+      fetchLibraryItems,
+      skipLibrary = false,
+    } = options;
 
+    const libraryPromise = skipLibrary || !fetchLibraryItems
+      ? Promise.resolve([] as MediaItem[])
+      : fetchLibraryItems();
+
+    const shouldCrawlServices = watchProviders.length > 0;
     const [libraryItems, providerMeta] = await Promise.all([
-      fetchLibraryItems(),
-      this.getProviderMeta(tmdbProvider, watchRegion, auth),
+      libraryPromise,
+      shouldCrawlServices ? this.getProviderMeta(tmdbProvider, watchRegion, auth) : Promise.resolve(new Map<string, WatchProvider>()),
     ]);
 
-    // Saved selections may predate a TMDB_ALLOWED_WATCH_PROVIDERS allowlist -
-    // ids without metadata were filtered out and must not feed the deck.
-    // Skip the guard when the metadata fetch itself failed (empty map), so a
-    // TMDB hiccup doesn't silently drop the whole streaming leg.
-    const activeServiceIds = providerMeta.size > 0
-      ? watchProviders.filter((id) => providerMeta.has(id))
-      : watchProviders;
+    const streaming = new Map<string, StreamingCatalogEntry>();
 
-    // Crawl discover once per selected service (not one union call): only a
-    // per-service crawl can attribute each title to the services carrying it.
-    const streaming = new Map<string, { item: MediaItem; serviceIds: Set<string> }>();
-    await Promise.all(
-      activeServiceIds.map(async (serviceId) => {
-        const items = await this.fetchServiceCatalog(tmdbProvider, auth, sessionFilters, serviceId, watchRegion);
-        for (const item of items) {
-          const existing = streaming.get(item.Id);
-          if (existing) {
-            existing.serviceIds.add(serviceId);
-          } else {
-            streaming.set(item.Id, { item, serviceIds: new Set([serviceId]) });
-          }
-        }
-      })
-    );
+    if (shouldCrawlServices) {
+      // Saved selections may predate a TMDB_ALLOWED_WATCH_PROVIDERS allowlist -
+      // ids without metadata were filtered out and must not feed the deck.
+      // Skip the guard when the metadata fetch itself failed (empty map), so a
+      // TMDB hiccup doesn't silently drop the whole streaming leg.
+      const activeServiceIds = providerMeta.size > 0
+        ? watchProviders.filter((id) => providerMeta.has(id))
+        : watchProviders;
 
-    // Index library items for dedupe
-    const libraryByTmdbId = new Map<string, MediaItem>();
-    const libraryByTitleYear = new Map<string, MediaItem>();
-    for (const item of libraryItems) {
-      item.InLibrary = true;
-      const tmdbId = getTmdbProviderId(item);
-      if (tmdbId) libraryByTmdbId.set(tmdbId, item);
-      const titleKey = this.titleYearKey(item);
-      if (titleKey) libraryByTitleYear.set(titleKey, item);
+      // Crawl discover once per selected service (not one union call): only a
+      // per-service crawl can attribute each title to the services carrying it.
+      await Promise.all(
+        activeServiceIds.map(async (serviceId) => {
+          const items = await this.fetchCatalogPages(tmdbProvider, auth, sessionFilters, {
+            watchProviders: [serviceId],
+            watchRegion,
+            watchMonetizationTypes: HYBRID_MONETIZATION_TYPES,
+          });
+          this.recordStreamingItems(streaming, items, serviceId);
+        })
+      );
+    } else {
+      // General TMDB Discover (no specific streaming service filter)
+      const items = await this.fetchCatalogPages(tmdbProvider, auth, sessionFilters, {
+        watchRegion,
+      });
+      this.recordStreamingItems(streaming, items);
     }
 
-    // Merge: library card wins and inherits streaming availability;
-    // streaming-only titles become tmdb:-prefixed cards.
-    const merged: MediaItem[] = [...libraryItems];
-    for (const { item, serviceIds } of streaming.values()) {
-      const watchProviderList = Array.from(serviceIds)
-        .map((id) => providerMeta.get(id))
-        .filter((p): p is WatchProvider => !!p);
-
-      const libraryMatch = libraryByTmdbId.get(item.Id)
-        || (this.titleYearKey(item) ? libraryByTitleYear.get(this.titleYearKey(item)!) : undefined);
-
-      if (libraryMatch) {
-        libraryMatch.WatchProviders = watchProviderList;
-      } else {
-        merged.push({
-          ...item,
-          Id: toHybridStreamingId(item.Id),
-          InLibrary: false,
-          WatchProviders: watchProviderList,
-        });
-      }
-    }
+    const merged = this.mergeCatalogItems(libraryItems, streaming.values(), providerMeta, !skipLibrary);
 
     logger.info(
       `Hybrid deck built: ${libraryItems.length} library items, ${streaming.size} streaming titles, ${merged.length} merged`
     );
 
     return merged;
+  }
+
+  /**
+   * Pure deduplication and merge of library items with TMDB discovery entries.
+   */
+  static mergeCatalogItems(
+    libraryItems: MediaItem[],
+    streamingEntries: Iterable<StreamingCatalogEntry>,
+    providerMeta: Map<string, WatchProvider>,
+    markLibrary = true,
+  ): MediaItem[] {
+    const libraryByKindAndTmdbId = new Map<string, MediaItem>();
+    const libraryByKindAndTitleYear = new Map<string, MediaItem>();
+
+    for (const item of libraryItems) {
+      if (markLibrary) item.InLibrary = true;
+      const kind = itemKind(item);
+      const tmdbId = getTmdbProviderId(item);
+      if (tmdbId) libraryByKindAndTmdbId.set(`${kind}:${tmdbId}`, item);
+      const titleKey = this.titleYearKey(item);
+      if (titleKey) libraryByKindAndTitleYear.set(`${kind}:${titleKey}`, item);
+    }
+
+    const merged: MediaItem[] = [...libraryItems];
+    for (const { item, serviceIds } of streamingEntries) {
+      const kind = itemKind(item);
+      const bareId = stripTypedPrefix(item.Id);
+      const titleKey = this.titleYearKey(item);
+
+      const watchProviderList = Array.from(serviceIds)
+        .map((id) => providerMeta.get(id))
+        .filter((p): p is WatchProvider => !!p);
+
+      const libraryMatch = libraryByKindAndTmdbId.get(`${kind}:${bareId}`)
+        || (titleKey ? libraryByKindAndTitleYear.get(`${kind}:${titleKey}`) : undefined);
+
+      if (libraryMatch) {
+        if (watchProviderList.length > 0) {
+          libraryMatch.WatchProviders = watchProviderList;
+        }
+      } else {
+        const typedId = isTmdbSourcedId(item.Id) ? item.Id : toStreamingId(kind, bareId);
+        merged.push({
+          ...item,
+          Id: typedId,
+          InLibrary: false,
+          ...(watchProviderList.length > 0 ? { WatchProviders: watchProviderList } : {}),
+        });
+      }
+    }
+
+    return merged;
+  }
+
+  private static recordStreamingItems(
+    streaming: Map<string, StreamingCatalogEntry>,
+    items: MediaItem[],
+    serviceId?: string,
+  ): void {
+    for (const item of items) {
+      const key = `${itemKind(item)}:${stripTypedPrefix(item.Id)}`;
+      const existing = streaming.get(key);
+      if (existing) {
+        if (serviceId) existing.serviceIds.add(serviceId);
+      } else {
+        streaming.set(key, {
+          item,
+          serviceIds: serviceId ? new Set([serviceId]) : new Set(),
+        });
+      }
+    }
   }
 
   private static async getProviderMeta(tmdbProvider: any, watchRegion: string, auth: any): Promise<Map<string, WatchProvider>> {
@@ -104,19 +192,24 @@ export class HybridDeckService {
     }
   }
 
-  private static async fetchServiceCatalog(
+  private static async fetchCatalogPages(
     tmdbProvider: any,
     auth: any,
     sessionFilters: Filters | null,
-    serviceId: string,
-    watchRegion: string
+    catalogOptions: {
+      watchProviders?: string[];
+      watchRegion: string;
+      watchMonetizationTypes?: string;
+    }
   ): Promise<MediaItem[]> {
     const items: MediaItem[] = [];
-    const seenIds = new Set<string>();
+    const seenKeys = new Set<string>();
+    const kinds = deckFetchKinds(sessionFilters);
 
     for (let page = 1; page <= HYBRID_TMDB_MAX_PAGES_PER_PROVIDER; page++) {
       try {
         const pageItems = await tmdbProvider.getItems({
+          kinds,
           genres: sessionFilters?.genres,
           excludedGenres: sessionFilters?.excludedGenres,
           years: (sessionFilters?.yearRange && sessionFilters.yearRange[0] !== undefined && sessionFilters.yearRange[1] !== undefined)
@@ -126,9 +219,9 @@ export class HybridDeckService {
           excludedRatings: sessionFilters?.excludedOfficialRatings,
           minCommunityRating: sessionFilters?.minCommunityRating,
           runtimeRange: sessionFilters?.runtimeRange,
-          watchProviders: [serviceId],
-          watchRegion,
-          watchMonetizationTypes: HYBRID_MONETIZATION_TYPES,
+          watchProviders: catalogOptions.watchProviders,
+          watchRegion: catalogOptions.watchRegion,
+          watchMonetizationTypes: catalogOptions.watchMonetizationTypes,
           themes: sessionFilters?.themes,
           excludedThemes: sessionFilters?.excludedThemes,
           tmdbLanguages: sessionFilters?.tmdbLanguages,
@@ -140,15 +233,17 @@ export class HybridDeckService {
         if (pageItems.length === 0) break;
 
         for (const item of pageItems) {
-          if (item && item.Id && !seenIds.has(item.Id)) {
-            seenIds.add(item.Id);
+          if (!item?.Id) continue;
+          const key = `${itemKind(item)}:${stripTypedPrefix(item.Id)}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
             items.push(item);
           }
         }
 
         if (pageItems.length < 20) break;
       } catch (error) {
-        logger.error(`Error fetching streaming catalog for provider ${serviceId}:`, error);
+        logger.error("Error fetching TMDB catalog for hybrid deck:", error);
         break;
       }
     }

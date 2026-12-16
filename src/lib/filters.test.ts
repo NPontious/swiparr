@@ -3,11 +3,13 @@ import test from "node:test";
 
 import {
   canonicalFilters,
+  defaultProviderFilter,
   effectiveDefaultSort,
   filtersFromState,
   hasAppliedFilters,
   hybridMergeActive,
   isFilterNoOp,
+  resolveEffectiveSourceMode,
   resolveFilterState,
   stableFiltersKey,
   watchProviderBaseline,
@@ -212,4 +214,54 @@ test("a legacy cookie is cleaned once the user actually changes something", () =
   assert.deepEqual(filters.genres, ["Comedy"]);
   assert.equal(filters.started, undefined);
   assert.equal(filters.kinds, undefined);
+});
+
+test("providerFilter defaults and overrides control hybrid merging and sort", () => {
+  assert.equal(defaultProviderFilter(jellyfin, []), "library");
+  assert.equal(defaultProviderFilter(hybrid, ["8"]), "both");
+
+  // Explicitly choosing TMDB Discover stores providerFilter and defaults sort to Popular
+  const tmdbOnlyState = {
+    ...resolveFilterState(null, jellyfin),
+    providerFilter: "tmdb" as const,
+    sortBy: effectiveDefaultSort(jellyfin, [], "tmdb"),
+  };
+  assert.equal(tmdbOnlyState.sortBy, "Popular");
+  const tmdbOnlyFilters = filtersFromState(tmdbOnlyState, jellyfin);
+  assert.equal(tmdbOnlyFilters.providerFilter, "tmdb");
+  assert.equal(tmdbOnlyFilters.sortBy, undefined);
+  assert.equal(hasAppliedFilters(tmdbOnlyFilters, jellyfin), true);
+
+  // Explicitly choosing Both without watch providers activates hybrid merge
+  assert.equal(hybridMergeActive(jellyfin, [], "both"), true);
+  assert.equal(effectiveDefaultSort(jellyfin, [], "both"), "Random");
+  const bothState = {
+    ...resolveFilterState(null, jellyfin),
+    providerFilter: "both" as const,
+    sortBy: "Random",
+  };
+  const bothFilters = filtersFromState(bothState, jellyfin);
+  assert.equal(bothFilters.providerFilter, "both");
+  assert.equal(bothFilters.sortBy, undefined);
+
+  // Explicitly choosing Library Only while Settings has watch providers turns off merge
+  assert.equal(hybridMergeActive(hybrid, ["8", "1899"], "library"), false);
+  const libraryOnlyState = {
+    ...resolveFilterState(null, hybrid),
+    providerFilter: "library" as const,
+    sortBy: "Trending",
+  };
+  const libraryOnlyFilters = filtersFromState(libraryOnlyState, hybrid);
+  assert.equal(libraryOnlyFilters.providerFilter, "library");
+  assert.equal(libraryOnlyFilters.sortBy, undefined);
+  assert.equal(isFilterNoOp(libraryOnlyFilters, resolveFilterState(libraryOnlyFilters, hybrid), hybrid), true);
+});
+
+test("resolveEffectiveSourceMode aligns server source selection with filter defaults", () => {
+  assert.equal(resolveEffectiveSourceMode(false, null, ["8"]), "library");
+  assert.equal(resolveEffectiveSourceMode(true, null, undefined), "library");
+  assert.equal(resolveEffectiveSourceMode(true, null, ["8"]), "both");
+  assert.equal(resolveEffectiveSourceMode(true, { genres: [], providerFilter: "tmdb" }, undefined), "tmdb");
+  assert.equal(resolveEffectiveSourceMode(true, { genres: [], providerFilter: "library" }, ["8"]), "library");
+  assert.equal(resolveEffectiveSourceMode(true, { genres: [], providerFilter: "both" }, undefined), "both");
 });

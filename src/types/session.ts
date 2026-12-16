@@ -6,6 +6,8 @@ import type { MediaKind } from "@/types/media";
  */
 export type DeckMode = "movies" | "shows" | "continue" | "episodes" | "mixed";
 
+export type SourceFilter = "library" | "tmdb" | "both";
+
 export interface Filters {
   genres: string[];
   excludedGenres?: string[];
@@ -21,6 +23,8 @@ export interface Filters {
   excludedThemes?: string[];
   tmdbLanguages?: string[];
   unplayedOnly?: boolean;
+  /** Source filter for hybrid-capable instances ("library" | "tmdb" | "both"). */
+  providerFilter?: SourceFilter;
   /** Absent on every filter object written before 2.0 — read it via `deckModeOf`. */
   deckMode?: DeckMode;
   /**

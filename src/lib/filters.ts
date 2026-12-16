@@ -1,7 +1,7 @@
 import { DEFAULT_LANGUAGES } from "./constants";
 import { deriveDeckMode } from "./deck-mode";
 import type { MediaKind } from "@/types/media";
-import type { Filters } from "@/types/session";
+import type { Filters, SourceFilter } from "@/types/session";
 
 /**
  * The filter drawer's state machine, in one place.
@@ -65,6 +65,7 @@ export interface FilterState {
   themeMode: FilterMode;
   languages: string[];
   sortBy: string;
+  providerFilter: SourceFilter;
   unplayedOnly: boolean;
   yearRange: [number, number];
   runtimeRange: [number, number];
@@ -83,14 +84,56 @@ export function watchProviderBaseline(ctx: FilterContext): string[] {
   return ctx.hybridCapable ? [...ctx.settingsWatchProviders] : [...ctx.availableWatchProviderIds];
 }
 
+/**
+ * Default source filter when `providerFilter` is not explicitly stored.
+ * Hybrid-capable providers default to "both" when streaming services are
+ * configured and "library" otherwise, matching upstream behaviour.
+ */
+export function defaultProviderFilter(
+  ctx: Pick<FilterContext, "hybridCapable">,
+  selection: string[]
+): SourceFilter {
+  return ctx.hybridCapable && selection.length > 0 ? "both" : "library";
+}
+
+/**
+ * Resolves the effective source mode for a deck query on the server.
+ */
+export function resolveEffectiveSourceMode(
+  hybridCapable: boolean,
+  stored: Filters | null | undefined,
+  watchProviders: string[] | undefined
+): SourceFilter {
+  if (!hybridCapable) return "library";
+  if (
+    stored?.providerFilter === "library" ||
+    stored?.providerFilter === "tmdb" ||
+    stored?.providerFilter === "both"
+  ) {
+    return stored.providerFilter;
+  }
+  return watchProviders?.length ? "both" : "library";
+}
+
 /** True when a deck fetch will actually merge catalogues (mirrors media-service). */
-export function hybridMergeActive(ctx: FilterContext, selection: string[]): boolean {
-  return ctx.hybridCapable && selection.length > 0;
+export function hybridMergeActive(
+  ctx: FilterContext,
+  selection: string[],
+  providerFilter?: SourceFilter
+): boolean {
+  const effective = providerFilter ?? defaultProviderFilter(ctx, selection);
+  return ctx.hybridCapable && effective === "both";
 }
 
 /** The sort a deck falls back to, given what the drawer has selected. */
-export function effectiveDefaultSort(ctx: FilterContext, selection: string[]): string {
-  return hybridMergeActive(ctx, selection) ? HYBRID_SORT : ctx.defaultSort;
+export function effectiveDefaultSort(
+  ctx: FilterContext,
+  selection: string[],
+  providerFilter?: SourceFilter
+): string {
+  if (hybridMergeActive(ctx, selection, providerFilter)) return HYBRID_SORT;
+  if (ctx.hybridCapable && providerFilter === "tmdb") return "Popular";
+  return ctx.defaultSort;
 }
 
 function seriesKindsOf(stored: Filters | null | undefined, hasSeries: boolean): ("movie" | "series")[] {
@@ -126,7 +169,10 @@ export function resolveFilterState(stored: Filters | null | undefined, ctx: Filt
   const watchProviders = stored && stored.watchProviders
     ? [...stored.watchProviders]
     : watchProviderBaseline(ctx);
-  const sortBy = stored?.sortBy || effectiveDefaultSort(ctx, watchProviders);
+  const providerFilter: SourceFilter = ctx.hybridCapable
+    ? (stored?.providerFilter ?? defaultProviderFilter(ctx, watchProviders))
+    : "library";
+  const sortBy = stored?.sortBy || effectiveDefaultSort(ctx, watchProviders, providerFilter);
   const hasExcludedGenres = !!stored?.excludedGenres?.length;
   const hasExcludedRatings = !!stored?.excludedOfficialRatings?.length;
   const hasExcludedThemes = !!stored?.excludedThemes?.length;
@@ -148,6 +194,7 @@ export function resolveFilterState(stored: Filters | null | undefined, ctx: Filt
     themeMode: hasExcludedThemes ? "exclude" : "include",
     languages: stored?.tmdbLanguages?.length ? [...stored.tmdbLanguages] : [...DEFAULT_LANGUAGES],
     sortBy,
+    providerFilter,
     unplayedOnly: stored?.unplayedOnly ?? true,
     yearRange: stored?.yearRange ? [stored.yearRange[0], stored.yearRange[1]] : [ctx.minYear, ctx.maxYear],
     runtimeRange: stored?.runtimeRange ? [stored.runtimeRange[0], stored.runtimeRange[1]] : [0, RUNTIME_MAX],
@@ -169,7 +216,8 @@ export function filtersFromState(state: FilterState, ctx: FilterContext): Filter
   const kinds = selectedKinds.length ? selectedKinds : (["movie"] as ("movie" | "series")[]);
   const everyKind = ctx.hasSeries ? kinds.length > 1 : kinds.length === 1 && kinds[0] === "movie";
   const baselineProviders = watchProviderBaseline(ctx);
-  const defaultSort = effectiveDefaultSort(ctx, state.watchProviders);
+  const defaultSource = defaultProviderFilter(ctx, state.watchProviders);
+  const defaultSort = effectiveDefaultSort(ctx, state.watchProviders, state.providerFilter);
   const languagesAreDefault = sameStringSet(state.languages, DEFAULT_LANGUAGES);
   const yearIsDefault = state.yearRange[0] === ctx.minYear && state.yearRange[1] === ctx.maxYear;
   const runtimeIsDefault = state.runtimeRange[0] === 0 && state.runtimeRange[1] === RUNTIME_MAX;
@@ -202,6 +250,9 @@ export function filtersFromState(state: FilterState, ctx: FilterContext): Filter
   }
   if (state.sortBy && state.sortBy !== defaultSort) {
     out.sortBy = state.sortBy;
+  }
+  if (ctx.hybridCapable && state.providerFilter !== defaultSource) {
+    out.providerFilter = state.providerFilter;
   }
   out.unplayedOnly = state.unplayedOnly;
   if (!yearIsDefault) {
