@@ -1,16 +1,18 @@
 "use client";
 import { useEffect, useState, useCallback, useMemo } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "sonner";
 import { useQuickConnectUpdates } from "@/lib/use-updates";
 import { usePlexPinAuth } from "@/hooks/usePlexPinAuth";
 import Image from "next/image";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import logo from "../../../public/icon0.svg"
+import logoLight from "../../../public/favicon.svg"
+import logoDark from "../../../public/favicon-dark.svg"
 import { apiClient } from "@/lib/api-client";
 import { cn, getErrorMessage } from "@/lib/utils";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { passwordFormHidden } from "@/lib/login-mode";
 import { PROVIDER_CAPABILITIES, ProviderType } from "@/lib/providers/types";
 import { createPlexPinClient, buildPlexAuthUrl } from "@/lib/plex/client-auth";
 
@@ -23,8 +25,17 @@ import { SecureContextCopyFallback } from "../SecureContextCopyFallback";
 
 
 
-export default function LoginContent() {
-  const { capabilities: initialCapabilities, basePath, provider, providerLock, providerUrls } = useRuntimeConfig();
+/** Server-resolved query string. The login page hands these down as plain values. */
+type SearchParamsRecord = Record<string, string | string[] | undefined>;
+
+interface LoginContentProps {
+  searchParams?: SearchParamsRecord;
+}
+
+const NO_SEARCH_PARAMS: SearchParamsRecord = {};
+
+export default function LoginContent({ searchParams: initialSearchParams = NO_SEARCH_PARAMS }: LoginContentProps) {
+  const { capabilities: initialCapabilities, basePath, provider, providerLock, providerUrls, hidePasswordLogin } = useRuntimeConfig();
 
   const [selectedProvider, setSelectedProvider] = useState<string>(provider);
 
@@ -63,7 +74,16 @@ export default function LoginContent() {
   const [plexPinCode, setPlexPinCode] = useState<string | null>(null);
   const [plexAuthUrl, setPlexAuthUrl] = useState<string | null>(null);
 
-  const searchParams = useSearchParams();
+  // `useSearchParams()` would defer this whole screen behind a Suspense boundary, so the form only
+  // appeared after hydration and every Radix id inside it was generated twice. The page reads the
+  // query on the server and passes it down; the same `get` shape keeps the call sites unchanged.
+  const searchParams = useMemo(() => ({
+    get: (key: string) => {
+      const value = initialSearchParams[key];
+      return Array.isArray(value) ? value[0] ?? null : value ?? null;
+    },
+  }), [initialSearchParams]);
+
   const router = useRouter();
 
   useEffect(() => {
@@ -76,7 +96,7 @@ export default function LoginContent() {
       });
 
       // Remove `reason` from the URL after showing the toast
-      const params = new URLSearchParams(searchParams.toString());
+      const params = new URLSearchParams(window.location.search);
       params.delete("reason");
 
       const query = params.toString();
@@ -315,7 +335,9 @@ export default function LoginContent() {
         title="Quick Connect Code"
         value={qcCode || ""}
       />
-      <Image src={logo} alt="Logo" className="size-16 dark:invert dark:opacity-90 opacity-75 absolute top-16" loading="eager" />
+      {/* The generated mark, not a hand-drawn logo: ink box on light, inverted box on dark. */}
+      <Image src={logoLight} alt="Messer Swipe" width={64} height={64} className="size-16 absolute top-16 dark:hidden" loading="eager" priority />
+      <Image src={logoDark} alt="Messer Swipe" width={64} height={64} className="size-16 absolute top-16 hidden dark:block" loading="eager" priority />
       <Card className={cn("w-full border-border bg-card text-card-foreground pt-8", !providerLock ? "max-w-sm" : "max-w-xs")}>
         <CardContent className={cn("transition-all duration-300 h-auto", !providerLock && "px-5")}>
           {wasMadeAdmin ? (
@@ -385,6 +407,11 @@ export default function LoginContent() {
                   setQcCode={setQcCode}
                   sessionCodeParam={sessionCodeParam}
                   hasQuickConnect={capabilities.hasQuickConnect}
+                  hidePasswordForm={passwordFormHidden({
+                    hidePasswordLogin,
+                    hasQuickConnect: capabilities.hasQuickConnect,
+                    provider: selectedProvider,
+                  })}
                   isExperimental={providerLock ? capabilities.isExperimental : selectedProvider === ProviderType.EMBY}
                   onProfilePictureChange={setProfilePicture}
                   activeTab={activeTab}

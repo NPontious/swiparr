@@ -1,10 +1,12 @@
-import { 
-  MediaProvider, 
-  ProviderCapabilities, 
-  SearchFilters, 
+import {
+  MediaProvider,
+  ProviderCapabilities,
+  SearchFilters,
   AuthContext,
+  ChildrenOptions,
   ImageResponse,
-  ProviderType
+  ProviderType,
+  PROVIDER_CAPABILITIES
 } from "../types";
 import { 
   MediaItem, 
@@ -16,7 +18,12 @@ import {
 import { apiClient, getEmbyUrl, getAuthenticatedHeaders } from "@/lib/emby/api";
 import { getCachedYears, getCachedGenres, getCachedLibraries, getCachedRatings } from "@/lib/emby/cached-queries";
 import { JellyfinQueryResultSchema, JellyfinItemSchema } from "../schemas";
+import { normaliseOverview } from "../overview";
 import { DEFAULT_THEMES } from "@/lib/constants";
+import { mapJellyfinItem } from "@/lib/providers/jellyfin/map";
+import { JELLYFIN_ITEM_FIELDS, toIncludeItemTypes } from "@/lib/providers/jellyfin/params";
+import { matchesStartedFilter } from "@/lib/series-state";
+import { isBrowseableCollectionType } from "@/lib/providers/collection-types";
 
 /**
  * Emby Provider
@@ -25,17 +32,7 @@ import { DEFAULT_THEMES } from "@/lib/constants";
 export class EmbyProvider implements MediaProvider {
   readonly name = ProviderType.EMBY;
   
-  readonly capabilities: ProviderCapabilities = {
-    hasAuth: true,
-    hasQuickConnect: false,
-    hasWatchlist: true,
-    hasLibraries: true,
-    hasSettings: true,
-    requiresServerUrl: true,
-    isExperimental: false,
-    hasStreamingSettings: false,
-    isAdminPanel: true,
-  };
+  readonly capabilities: ProviderCapabilities = PROVIDER_CAPABILITIES[ProviderType.EMBY];
 
   async getItems(filters: SearchFilters, auth?: AuthContext): Promise<MediaItem[]> {
     // If multiple libraries are selected, we need to fetch from each one and merge
@@ -62,9 +59,9 @@ export class EmbyProvider implements MediaProvider {
     }
 
     const params: Record<string, any> = {
-      IncludeItemTypes: filters.mediaType === "tv" ? "Series" : filters.mediaType === "both" ? "Movie,Series" : "Movie",
+      IncludeItemTypes: toIncludeItemTypes(filters.kinds),
       Recursive: true,
-      Fields: "Overview,RunTimeTicks,ProductionYear,CommunityRating,OfficialRating,Genres,ImageTags,BackdropImageTags,UserData,PreferredMetadataLanguage,ProductionLocations,MediaStreams",
+      Fields: JELLYFIN_ITEM_FIELDS,
       SortBy: filters.sortBy === "Random" ? "Random" : 
               filters.sortBy === "Trending" ? "CommunityRating" :
               filters.sortBy === "Popular" ? "CommunityRating" :
@@ -93,20 +90,66 @@ export class EmbyProvider implements MediaProvider {
 
     const res = await apiClient.get(getEmbyUrl(`/Users/${auth?.userId}/Items`, auth?.serverUrl), {
       params,
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
     });
 
     const data = JellyfinQueryResultSchema.parse(res.data);
-    let rawItems = data.Items;
-    return rawItems.map((item) => this.mapToMediaItem(item));
+    const rawItems = data.Items;
+    // Emby returns the same payload shape as Jellyfin, so the shared mapper is the
+    // single source of Kind/series fields rather than a second hand-written one.
+    const items = rawItems.map((item) => mapJellyfinItem(item));
+    if (filters.started && filters.started !== "any") {
+      return items.filter((item) => matchesStartedFilter(item, filters.started!));
+    }
+    return items;
   }
 
   async getItemDetails(id: string, auth?: AuthContext, _options?: { includeUserState?: boolean }): Promise<MediaItem> {
     const res = await apiClient.get(getEmbyUrl(`/Users/${auth?.userId}/Items/${id}`, auth?.serverUrl), {
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
     });
     const data = JellyfinItemSchema.parse(res.data);
     return this.mapToMediaItem(data);
+  }
+
+  /**
+   * Seasons or episodes of one series. Emby's tree is Jellyfin's, so the request
+   * shape is identical; only the URL builder differs.
+   */
+  async getChildren(
+    seriesId: string,
+    kind: "season" | "episode",
+    auth?: AuthContext,
+    options?: ChildrenOptions
+  ): Promise<MediaItem[]> {
+    if (!auth?.userId) throw new Error("Auth credentials required");
+    const path = kind === "season" ? `/Shows/${seriesId}/Seasons` : `/Shows/${seriesId}/Episodes`;
+    const params: Record<string, any> = { userId: auth.userId, Fields: JELLYFIN_ITEM_FIELDS };
+    if (kind === "episode" && typeof options?.season === "number") params.season = options.season;
+    // Same narrowing as Jellyfin: a show's whole episode list is not the deck.
+    if (kind === "episode") {
+      if (options?.unwatchedOnly) params.IsPlayed = false;
+      if (typeof options?.limit === "number" && options.limit > 0) params.Limit = options.limit;
+      if (options?.random) params.SortBy = "Random";
+    }
+
+    const res = await apiClient.get(getEmbyUrl(path, auth.serverUrl), {
+      params,
+      headers: auth.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
+    });
+    const data = JellyfinQueryResultSchema.parse(res.data);
+    return data.Items.map((item) => mapJellyfinItem(item));
+  }
+
+  /** Next unwatched episode per series — the Continue deck. */
+  async getNextUp(auth?: AuthContext, limit = 24): Promise<MediaItem[]> {
+    if (!auth?.userId) throw new Error("Auth credentials required");
+    const res = await apiClient.get(getEmbyUrl("/Shows/NextUp", auth.serverUrl), {
+      params: { userId: auth.userId, Limit: limit, Fields: JELLYFIN_ITEM_FIELDS },
+      headers: auth.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
+    });
+    const data = JellyfinQueryResultSchema.parse(res.data);
+    return data.Items.map((item) => mapJellyfinItem(item));
   }
 
   async getGenres(auth?: AuthContext): Promise<MediaGenre[]> {
@@ -127,10 +170,10 @@ export class EmbyProvider implements MediaProvider {
     const res = await apiClient.get(getEmbyUrl("/Items/Filters2", auth?.serverUrl), {
       params: {
         userId: auth?.userId,
-        includeItemTypes: "Movie,Series",
+        includeItemTypes: "Movie",
         recursive: true,
       },
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
     });
 
     // The response contains a Tags array directly
@@ -180,7 +223,7 @@ export class EmbyProvider implements MediaProvider {
     }
     const items = await getCachedLibraries(auth.accessToken, auth.deviceId, auth.userId, auth.serverUrl);
     return items
-      .filter((l: any) => l.CollectionType === "movies")
+      .filter((l: any) => isBrowseableCollectionType(l.CollectionType))
       .map((l: any) => ({
         Id: l.Id,
         Name: l.Name,
@@ -198,7 +241,7 @@ export class EmbyProvider implements MediaProvider {
     const { getBlurDataURL } = await import("@/lib/server/image-blur");
     try {
         const imageUrl = this.getImageUrl(itemId, (type || "Primary") as any, undefined, auth) + "?maxWidth=20&quality=50";
-        const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+        const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
         return await getBlurDataURL(itemId, imageUrl, headers) || "";
     } catch (e) {
         return "";
@@ -207,7 +250,7 @@ export class EmbyProvider implements MediaProvider {
 
   async fetchImage(itemId: string, type: string, tag?: string, auth?: AuthContext, options?: Record<string, string>): Promise<ImageResponse> {
     const url = this.getImageUrl(itemId, type as any, tag, auth);
-    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
     const res = await apiClient.get(url, {
       responseType: "arraybuffer",
       headers,
@@ -215,26 +258,26 @@ export class EmbyProvider implements MediaProvider {
     });
     return {
       data: res.data,
-      contentType: res.headers["content-type"] || "image/webp"
+      contentType: (res.headers["content-type"] as string) || "image/webp"
     };
   }
 
   async authenticate(username: string, password?: string, deviceId?: string, serverUrl?: string): Promise<any> {
     const { authenticateEmby } = await import("@/lib/emby/api");
-    return authenticateEmby(username, password || "", deviceId || "Swiparr", serverUrl);
+    return authenticateEmby(username, password || "", deviceId || "Messer Swipe", serverUrl);
   }
 
   async toggleWatchlist(itemId: string, action: "add" | "remove", auth?: AuthContext): Promise<void> {
     const url = getEmbyUrl(`/Users/${auth?.userId}/Items/${itemId}/Rating`, auth?.serverUrl);
     await apiClient.post(url, null, { 
       params: { Likes: action === "add" },
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {}
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {}
     });
   }
 
   async toggleFavorite(itemId: string, action: "add" | "remove", auth?: AuthContext): Promise<void> {
     const url = getEmbyUrl(`/Users/${auth?.userId}/FavoriteItems/${itemId}`, auth?.serverUrl);
-    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
     if (action === "add") {
       await apiClient.post(url, null, { headers });
     } else {
@@ -266,13 +309,12 @@ export class EmbyProvider implements MediaProvider {
     return {
       Id: item.Id,
       Name: item.Name,
-      Type: item.Type,
       OriginalTitle: item.OriginalTitle,
       Language: this.getItemLanguage(item),
       RunTimeTicks: item.RunTimeTicks,
       ProductionYear: item.ProductionYear,
       CommunityRating: item.CommunityRating,
-      Overview: item.Overview,
+      Overview: normaliseOverview(item.Overview),
       Taglines: item.Taglines,
       OfficialRating: item.OfficialRating,
       Genres: item.Genres,

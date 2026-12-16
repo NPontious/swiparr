@@ -10,13 +10,21 @@ import {
     CollapsibleContent,
     CollapsibleTrigger,
 } from "@/components/ui/collapsible"
-import { Shield, Library, Check, Loader2, ChevronDown, ChevronRight } from "lucide-react";
+import {
+  Shield,
+  Books,
+  Check,
+  CircleNotch,
+  CaretDown,
+  CaretRight,
+} from "@phosphor-icons/react/dist/ssr";
 import { toast } from "sonner";
 import { getErrorMessage } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import { Spinner } from "@/components/ui/spinner"
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useSession, useAdminStatus, useMediaLibraries, useAdminLibraries, useUpdateAdminLibraries, useClaimAdmin } from "@/hooks/api";
+import { collectionTypeLabel } from "@/lib/providers/collection-types";
 import { MediaLibrary } from "@/types/media";
 
 export function AdminSettings() {
@@ -114,13 +122,13 @@ export function AdminSettings() {
                                 <CollapsibleTrigger asChild>
                                     <button className="flex items-center justify-between w-full group cursor-pointer">
                                         <div className="flex items-center gap-2 text-sm font-medium">
-                                            <Library className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                                            <Books className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
                                             Libraries
                                         </div>
                                         {isExpanded ? (
-                                            <ChevronDown className="size-4 text-muted-foreground" />
+                                            <CaretDown className="size-4 text-muted-foreground" />
                                         ) : (
-                                            <ChevronRight className="size-4 text-muted-foreground" />
+                                            <CaretRight className="size-4 text-muted-foreground" />
                                         )}
                                     </button>
                                 </CollapsibleTrigger>
@@ -146,7 +154,7 @@ export function AdminSettings() {
                                     </div>
                                     {isLoadingLibs ? (
                                         <div className="flex items-center justify-center py-4">
-                                            <Loader2 className="size-6 animate-spin text-muted-foreground" />
+                                            <CircleNotch className="size-6 animate-spin text-muted-foreground" />
                                         </div>
                                     ) : (
                                         <div className="grid gap-2">
@@ -171,7 +179,7 @@ export function AdminSettings() {
                                                             <div className="flex flex-col items-start gap-0.5 text-left">
                                                                 <span>{lib.Name}</span>
                                                                 <span className="text-[10px] uppercase tracking-wider opacity-60">
-                                                                    {lib.CollectionType}
+                                                                    {collectionTypeLabel(lib.CollectionType)}
                                                                 </span>
                                                             </div>
                                                             {isIncluded && <Check className="size-4" />}

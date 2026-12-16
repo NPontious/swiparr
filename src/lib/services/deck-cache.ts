@@ -1,5 +1,6 @@
 import { MediaItem } from "@/types/media";
-import { shuffleWithSeed } from "@/lib/utils";
+import type { Filters } from "@/types/session";
+import { deckModeOf } from "@/lib/deck-mode";
 
 interface DeckCacheEntry {
   orderedIds: string[];
@@ -10,7 +11,61 @@ interface DeckCacheEntry {
 
 const CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
 
-class DeckCacheService {
+/**
+ * How many deck shapes may live at once.
+ *
+ * The TTL alone was not a bound: an entry was only deleted when someone asked for
+ * that exact key again, so a long-lived process with many filter combinations (and
+ * any member who keeps changing the drawer) only ever grew. Twelve covers a
+ * household's simultaneous shapes with room to spare; the oldest is evicted first.
+ * An entry holds up to `DECK_SHORTLIST` (800) items, so twelve is tens of MB, not
+ * hundreds.
+ */
+const MAX_CACHE_ENTRIES = 12;
+
+/** Exported so a test can prove the bound without guessing the constant. */
+export const DECK_CACHE_LIMITS = { maxEntries: MAX_CACHE_ENTRIES, ttlMs: CACHE_TTL_MS } as const;
+
+/**
+ * Deterministic fingerprint of a filter object: same shape, same order, same key.
+ * Exported so a test can prove two deck shapes differ without a database.
+ */
+export function filtersFingerprint(filters: Record<string, any>): string {
+  const sorted = Object.entries(filters)
+    .filter(([, value]) => value !== undefined && value !== null)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}:${JSON.stringify(value)}`)
+    .join('|');
+  let hash = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const char = sorted.charCodeAt(i);
+    hash = ((hash << 5) - hash) + char;
+    hash = hash & hash; // Convert to 32bit integer
+  }
+  return Math.abs(hash).toString(36);
+}
+
+/**
+ * Which deck a cache entry belongs to.
+ *
+ * This has to carry everything that makes the deck a different deck. It did not
+ * carry `kinds`/`deckMode`, so switching Movies → Shows inside the TTL found the
+ * film deck under the same key and served it — a filter the service ignores is a
+ * bug, and so is a cache that ignores one.
+ */
+export function deckFiltersKey(filters: Filters | null | undefined, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    kinds: filters?.kinds,
+    deckMode: deckModeOf(filters),
+    showUnit: filters?.showUnit,
+    status: filters?.status,
+    started: filters?.started,
+    sortBy: filters?.sortBy,
+    ...extra,
+  };
+}
+
+export class DeckCacheService {
   private cache: Map<string, DeckCacheEntry> = new Map();
 
   private generateCacheKey(sessionCode: string, provider: string, filtersHash: string): string {
@@ -18,27 +73,40 @@ class DeckCacheService {
   }
 
   private generateFiltersHash(filters: Record<string, any>): string {
-    // Create a deterministic hash from filters
-    const sorted = Object.entries(filters)
-      .filter(([, value]) => value !== undefined && value !== null)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, value]) => `${key}:${JSON.stringify(value)}`)
-      .join('|');
-    return this.simpleHash(sorted);
-  }
-
-  private simpleHash(str: string): string {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash; // Convert to 32bit integer
-    }
-    return Math.abs(hash).toString(36);
+    return filtersFingerprint(filters);
   }
 
   private isExpired(entry: DeckCacheEntry): boolean {
     return Date.now() - entry.createdAt > CACHE_TTL_MS;
+  }
+
+  /** Number of decks held; a test asserts the bound. */
+  get size(): number {
+    return this.cache.size;
+  }
+
+  /**
+   * Drop expired entries, then evict oldest-by-creation until one more fits.
+   * Called before every insert, so the cap holds without a background timer.
+   */
+  private evict(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.cache) {
+      if (now - entry.createdAt > CACHE_TTL_MS) this.cache.delete(key);
+    }
+
+    while (this.cache.size >= MAX_CACHE_ENTRIES) {
+      let oldestKey: string | null = null;
+      let oldestCreatedAt = Number.POSITIVE_INFINITY;
+      for (const [key, entry] of this.cache) {
+        if (entry.createdAt < oldestCreatedAt) {
+          oldestCreatedAt = entry.createdAt;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === null) break;
+      this.cache.delete(oldestKey);
+    }
   }
 
   getCachedDeck(
@@ -72,6 +140,8 @@ class DeckCacheService {
   ): void {
     const filtersHash = this.generateFiltersHash(filters);
     const cacheKey = this.generateCacheKey(sessionCode, provider, filtersHash);
+
+    this.evict();
 
     this.cache.set(cacheKey, {
       orderedIds,

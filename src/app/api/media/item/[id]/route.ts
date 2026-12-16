@@ -7,6 +7,11 @@ import { db, likes, sessionMembers } from "@/lib/db";
 import { eq, and, isNull, or } from "drizzle-orm";
 import { AuthService } from "@/lib/services/auth-service";
 import { getMediaProvider } from "@/lib/providers/factory";
+import { ProviderType } from "@/lib/providers/types";
+import { detailsIdFor, resolveItemSource, isTmdbSourcedId, getTmdbProviderId } from "@/lib/providers/item-source";
+import { getEffectiveCapabilities } from "@/lib/runtime-config";
+import { logger } from "@/lib/logger";
+import { attachWatchProviders } from "@/lib/services/watch-providers";
 import { handleApiError } from "@/lib/api-utils";
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -18,7 +23,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { searchParams } = new URL(request.url);
   const sessionCodeQuery = searchParams.get("sessionCode");
   const includeUserState = searchParams.get("includeUserState") !== "0";
-  const sourceProvider = searchParams.get("provider");
 
   // Determine which session code to use for looking up likes
   // 1. Explicit query param (important for distinguishing solo vs session likes in lists)
@@ -29,8 +33,26 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
   try {
     const auth = await AuthService.getEffectiveCredentials(session);
-    const provider = getMediaProvider(sourceProvider || auth.provider);
-    const item = await provider.getItemDetails(id, auth, { includeUserState });
+    // Hybrid decks contain tmdb:-prefixed streaming-only items - dispatch those to TMDB
+    const { providerType, externalId } = resolveItemSource(id, auth.provider || ProviderType.JELLYFIN);
+    const provider = getMediaProvider(providerType);
+    // TMDB keeps films and series in separate id spaces, so it needs the typed id
+    // to know which endpoint to call; other providers take the bare external id.
+    const detailsId = detailsIdFor(id, providerType);
+    const item = await provider.getItemDetails(detailsId, auth, { includeUserState });
+    // Keep the prefixed id: likes/swipes/undo on the client are keyed by it
+    item.Id = id;
+
+    const hybridCapable = auth.provider === ProviderType.JELLYFIN
+      && getEffectiveCapabilities(ProviderType.JELLYFIN).hasStreamingSettings;
+
+    if (isTmdbSourcedId(id)) {
+      item.InLibrary = false;
+    } else if (hybridCapable) {
+      item.InLibrary = true;
+      // One TMDB call, non-fatal — shared with the likes list so both routes answer the same way.
+      await attachWatchProviders(item, auth);
+    }
 
     const itemLikes = await db.select().from(likes).where(and(
         eq(likes.externalId, id),
@@ -68,7 +90,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     // Add sessionCode to the item so the UI knows the context it was fetched for
     (item as any).sessionCode = targetSessionCode;
 
-    item.BlurDataURL = await provider.getBlurDataUrl(id, "Primary", auth);
+    item.BlurDataURL = await provider.getBlurDataUrl(externalId, "Primary", auth);
 
     if (!includeUserState && item.UserData) {
       item.UserData = undefined;

@@ -4,7 +4,7 @@ import React, { createContext, useContext, useState } from "react";
 import { MovieDetailView } from "./MovieDetailView";
 
 interface MovieDetailContextType {
-  openMovie: (id: string, options?: { showLikedBy?: boolean; sessionCode?: string | null; provider?: string }) => void;
+  openMovie: (id: string, options?: { showLikedBy?: boolean; sessionCode?: string | null }) => void;
   closeMovie: () => void;
 }
 
@@ -14,30 +14,30 @@ export function MovieDetailProvider({ children }: { children: React.ReactNode })
   const [selectedMovieId, setSelectedMovieId] = useState<string | null>(null);
   const [showLikedBy, setShowLikedBy] = useState<boolean | undefined>();
   const [sessionCode, setSessionCode] = useState<string | null | undefined>();
-  const [provider, setProvider] = useState<string | undefined>();
 
-  const openMovie = (id: string, options?: { showLikedBy?: boolean; sessionCode?: string | null; provider?: string }) => { 
+  const openMovie = (id: string, options?: { showLikedBy?: boolean; sessionCode?: string | null }) => { 
     setSelectedMovieId(id); 
     setShowLikedBy(options?.showLikedBy);
     setSessionCode(options?.sessionCode);
-    setProvider(options?.provider);
   }
   const closeMovie = () => { 
     setSelectedMovieId(null); 
     setShowLikedBy(undefined);
     setSessionCode(undefined);
-    setProvider(undefined);
   }
 
   return (
     <MovieDetailContext.Provider value={{ openMovie, closeMovie }}>
       {children}
-      <MovieDetailView 
-        movieId={selectedMovieId} 
-        onClose={closeMovie} 
-        showLikedBy={showLikedBy} 
+      {/* Keyed on the id: one mount per opened title, so the detail view's "was this
+          cached when the sheet opened" state is an initial value rather than an update
+          racing the open animation. */}
+      <MovieDetailView
+        key={selectedMovieId ?? "closed"}
+        movieId={selectedMovieId}
+        onClose={closeMovie}
+        showLikedBy={showLikedBy}
         sessionCode={sessionCode}
-        provider={provider}
       />
     </MovieDetailContext.Provider>
   );

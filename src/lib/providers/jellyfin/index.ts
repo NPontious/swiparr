@@ -1,10 +1,12 @@
-import { 
-  MediaProvider, 
-  ProviderCapabilities, 
-  SearchFilters, 
+import {
+  MediaProvider,
+  ProviderCapabilities,
+  SearchFilters,
   AuthContext,
+  ChildrenOptions,
   ImageResponse,
-  ProviderType
+  ProviderType,
+  PROVIDER_CAPABILITIES
 } from "../types";
 
 import { 
@@ -19,6 +21,10 @@ import { getCachedYears, getCachedGenres, getCachedLibraries, getCachedRatings }
 import { JellyfinQueryResultSchema, JellyfinItemSchema } from "../schemas";
 import { logger } from "@/lib/logger";
 import { DEFAULT_THEMES } from "@/lib/constants";
+import { mapJellyfinItem } from "./map";
+import { JELLYFIN_ITEM_FIELDS, toIncludeItemTypes } from "./params";
+import { interleaveByKind, splitPaging } from "./interleave";
+import { matchesStartedFilter } from "@/lib/series-state";
 
 /**
  * Jellyfin Provider
@@ -27,17 +33,7 @@ import { DEFAULT_THEMES } from "@/lib/constants";
 export class JellyfinProvider implements MediaProvider {
   readonly name = ProviderType.JELLYFIN;
   
-  readonly capabilities: ProviderCapabilities = {
-    hasAuth: true,
-    hasQuickConnect: true,
-    hasWatchlist: true,
-    hasLibraries: true,
-    hasSettings: true,
-    requiresServerUrl: true,
-    isExperimental: false,
-    hasStreamingSettings: true,
-    isAdminPanel: true
-  };
+  readonly capabilities: ProviderCapabilities = PROVIDER_CAPABILITIES[ProviderType.JELLYFIN];
 
   async getItems(filters: SearchFilters, auth?: AuthContext): Promise<MediaItem[]> {
     // If multiple libraries are selected, we need to fetch from each one and merge
@@ -67,10 +63,13 @@ export class JellyfinProvider implements MediaProvider {
       return unique.slice(0, filters.limit || 20);
     }
 
+    const includeItemTypes = toIncludeItemTypes(filters.kinds);
+    const typeList = includeItemTypes.split(",").filter(Boolean);
     const params: Record<string, any> = {
-      IncludeItemTypes: filters.mediaType === "tv" ? "Series" : filters.mediaType === "both" ? "Movie,Series" : "Movie",
+      // Kinds drive the item type: movies by default, `Movie,Series` for mixed.
+      IncludeItemTypes: includeItemTypes,
       Recursive: true,
-      Fields: "Overview,RunTimeTicks,ProductionYear,CommunityRating,OfficialRating,Genres,ImageTags,BackdropImageTags,UserData,PreferredMetadataLanguage,ProductionLocations,MediaStreams,ProviderIds",
+      Fields: JELLYFIN_ITEM_FIELDS,
       SortBy: filters.sortBy === "Random" ? "Random" : 
               filters.sortBy === "Trending" ? "CommunityRating" :
               filters.sortBy === "Popular" ? "CommunityRating" :
@@ -97,22 +96,104 @@ export class JellyfinProvider implements MediaProvider {
       params.SearchTerm = filters.searchTerm;
     }
 
-    const res = await apiClient.get(getJellyfinUrl(`/Users/${auth?.userId}/Items`, auth?.serverUrl), {
+    const fetchPage = async (pageParams: Record<string, any>) => {
+      const res = await apiClient.get(getJellyfinUrl(`/Users/${auth?.userId}/Items`, auth?.serverUrl), {
+        params: pageParams,
+        headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
+      });
+      const data = JellyfinQueryResultSchema.parse(res.data);
+      return data.Items.map((item) => mapJellyfinItem(item));
+    };
+
+    // Jellyfin buckets a mixed `Movie,Series` query by type before paging, so a
+    // 20-row page of a film-heavy library is 20 films and a mixed deck never shows
+    // a show. Ask once per type and interleave; the page is then genuinely mixed.
+    let items: MediaItem[];
+    if (typeList.length > 1) {
+      const pageSize = filters.limit || 20;
+      const paging = splitPaging(pageSize, filters.offset || 0, typeList.length);
+      const pages = await Promise.all(
+        typeList.map((type) =>
+          fetchPage({ ...params, IncludeItemTypes: type, Limit: paging.limit, StartIndex: paging.offset })
+        )
+      );
+      items = interleaveByKind(pages, pageSize);
+    } else {
+      items = await fetchPage(params);
+    }
+
+    // Jellyfin has no server-side "series not started" filter, so the series
+    // modes filter on the counts it returns. Movies always pass.
+    if (filters.started && filters.started !== "any") {
+      return items.filter((item) => matchesStartedFilter(item, filters.started!));
+    }
+    return items;
+  }
+
+  /**
+   * Seasons or episodes of one series, in air order.
+   * Jellyfin splits these across /Shows/{id}/Seasons and /Shows/{id}/Episodes.
+   */
+  async getChildren(
+    seriesId: string,
+    kind: "season" | "episode",
+    auth?: AuthContext,
+    options?: ChildrenOptions
+  ): Promise<MediaItem[]> {
+    if (!auth?.userId) throw new Error("Auth credentials required");
+
+    const path = kind === "season"
+      ? `/Shows/${seriesId}/Seasons`
+      : `/Shows/${seriesId}/Episodes`;
+
+    const params: Record<string, any> = {
+      userId: auth.userId,
+      Fields: JELLYFIN_ITEM_FIELDS,
+    };
+    // Undefined means "every season"; 0 is a real season number.
+    if (kind === "episode" && typeof options?.season === "number") {
+      params.season = options.season;
+    }
+    // The episodes deck asks for twenty; a show can have eight hundred, so the
+    // narrowing happens here instead of after the whole list has been sent.
+    if (kind === "episode") {
+      if (options?.unwatchedOnly) params.IsPlayed = false;
+      if (typeof options?.limit === "number" && options.limit > 0) params.Limit = options.limit;
+      if (options?.random) params.SortBy = "Random";
+    }
+
+    const res = await apiClient.get(getJellyfinUrl(path, auth.serverUrl), {
       params,
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+      headers: auth.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
     });
 
     const data = JellyfinQueryResultSchema.parse(res.data);
-    let rawItems = data.Items;
-    return rawItems.map((item) => this.mapToMediaItem(item));
+    return data.Items.map((item) => mapJellyfinItem(item));
+  }
+
+  /** Next unwatched episode per series — the Continue deck. */
+  async getNextUp(auth?: AuthContext, limit = 24): Promise<MediaItem[]> {
+    if (!auth?.userId) throw new Error("Auth credentials required");
+
+    const res = await apiClient.get(getJellyfinUrl("/Shows/NextUp", auth.serverUrl), {
+      params: {
+        userId: auth.userId,
+        Limit: limit,
+        Fields: JELLYFIN_ITEM_FIELDS,
+      },
+      headers: auth.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
+    });
+
+    const data = JellyfinQueryResultSchema.parse(res.data);
+    return data.Items.map((item) => mapJellyfinItem(item));
   }
 
   async getItemDetails(id: string, auth?: AuthContext, _options?: { includeUserState?: boolean }): Promise<MediaItem> {
     const res = await apiClient.get(getJellyfinUrl(`/Users/${auth?.userId}/Items/${id}`, auth?.serverUrl), {
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
     });
     const data = JellyfinItemSchema.parse(res.data);
-    return this.mapToMediaItem(data);
+    return mapJellyfinItem(data);
   }
 
   async getGenres(auth?: AuthContext): Promise<MediaGenre[]> {
@@ -138,10 +219,10 @@ export class JellyfinProvider implements MediaProvider {
       const res = await apiClient.get(url, {
         params: {
           userId: auth?.userId,
-          includeItemTypes: "Movie,Series",
+          includeItemTypes: "Movie",
           recursive: true,
         },
-        headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {},
+        headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {},
       });
 
       logger.debug("[JellyfinProvider.getThemes] Response data:", res.data);
@@ -224,7 +305,7 @@ export class JellyfinProvider implements MediaProvider {
     const { getBlurDataURL } = await import("@/lib/server/image-blur");
     try {
         const imageUrl = this.getImageUrl(itemId, (type || "Primary") as any, undefined, auth) + "?maxWidth=20&quality=50";
-        const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+        const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
         return await getBlurDataURL(itemId, imageUrl, headers) || "";
     } catch (e) {
         return "";
@@ -233,7 +314,7 @@ export class JellyfinProvider implements MediaProvider {
 
   async fetchImage(itemId: string, type: string, tag?: string, auth?: AuthContext, options?: Record<string, string>): Promise<ImageResponse> {
     const url = this.getImageUrl(itemId, type as any, tag, auth);
-    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
     const res = await apiClient.get(url, {
       responseType: "arraybuffer",
       headers,
@@ -241,26 +322,26 @@ export class JellyfinProvider implements MediaProvider {
     });
     return {
       data: res.data,
-      contentType: res.headers["content-type"] || "image/webp"
+      contentType: (res.headers["content-type"] as string) || "image/webp"
     };
   }
 
   async authenticate(username: string, password?: string, deviceId?: string, serverUrl?: string): Promise<any> {
     const { authenticateJellyfin } = await import("@/lib/jellyfin/api");
-    return authenticateJellyfin(username, password || "", deviceId || "Swiparr", serverUrl);
+    return authenticateJellyfin(username, password || "", deviceId || "Messer Swipe", serverUrl);
   }
 
   async toggleWatchlist(itemId: string, action: "add" | "remove", auth?: AuthContext): Promise<void> {
     const url = getJellyfinUrl(`/Users/${auth?.userId}/Items/${itemId}/Rating`, auth?.serverUrl);
     await apiClient.post(url, null, { 
       params: { Likes: action === "add" },
-      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {}
+      headers: auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {}
     });
   }
 
   async toggleFavorite(itemId: string, action: "add" | "remove", auth?: AuthContext): Promise<void> {
     const url = getJellyfinUrl(`/Users/${auth?.userId}/FavoriteItems/${itemId}`, auth?.serverUrl);
-    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Swiparr") : {};
+    const headers = auth?.accessToken ? getAuthenticatedHeaders(auth.accessToken, auth.deviceId || "Messer Swipe") : {};
     if (action === "add") {
       await apiClient.post(url, null, { headers });
     } else {
@@ -268,61 +349,4 @@ export class JellyfinProvider implements MediaProvider {
     }
   }
 
-  private getItemLanguage(item: any): string | undefined {
-    const preferred = item.PreferredMetadataLanguage?.trim();
-    if (preferred) {
-      return preferred;
-    }
-
-    const streams = Array.isArray(item.MediaStreams) ? item.MediaStreams : [];
-    const audioStreams = streams.filter((stream: { Type: any; }) => {
-      const type = typeof stream?.Type === "string" ? stream.Type : "";
-      return type.toLowerCase() === "audio";
-    });
-
-    const defaultAudio = audioStreams.find((stream: { IsDefault: any; Language: any; }) => stream?.IsDefault && stream?.Language);
-    if (defaultAudio?.Language) {
-      return defaultAudio.Language;
-    }
-
-    return audioStreams.find((stream: { Language: any; }) => stream?.Language)?.Language;
-  }
-
-  private mapToMediaItem(item: any): MediaItem {
-    return {
-      Id: item.Id,
-      Name: item.Name,
-      Type: item.Type,
-      OriginalTitle: item.OriginalTitle,
-      Language: this.getItemLanguage(item),
-      RunTimeTicks: item.RunTimeTicks,
-      ProductionYear: item.ProductionYear,
-      CommunityRating: item.CommunityRating,
-      Overview: item.Overview,
-      Taglines: item.Taglines,
-      OfficialRating: item.OfficialRating,
-      Genres: item.Genres,
-      People: item.People?.map((p: any) => ({
-        Name: p.Name,
-        Id: p.Id,
-        Role: p.Role,
-        Type: p.Type,
-        PrimaryImageTag: p.PrimaryImageTag,
-      })),
-      ImageTags: item.ImageTags,
-      BackdropImageTags: item.BackdropImageTags,
-      UserData: item.UserData ? {
-        IsFavorite: item.UserData.IsFavorite,
-        Likes: item.UserData.Likes,
-        Played: item.UserData.Played,
-      } : undefined,
-      sourceProvider: ProviderType.JELLYFIN,
-      resolvedProvider: ProviderType.JELLYFIN,
-      ExternalIds: {
-        TmdbId: item.ProviderIds?.Tmdb,
-        ImdbId: item.ProviderIds?.Imdb,
-        ...item.ProviderIds,
-      }
-    };
-  }
 }

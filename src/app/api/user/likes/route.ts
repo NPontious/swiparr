@@ -9,8 +9,10 @@ import { EventService } from "@/lib/services/event-service";
 import { EVENT_TYPES } from "@/lib/events";
 import { AuthService } from "@/lib/services/auth-service";
 import { getMediaProvider } from "@/lib/providers/factory";
+import { detailsIdFor, resolveItemSource } from "@/lib/providers/item-source";
 import { handleApiError } from "@/lib/api-utils";
 import { logger } from "@/lib/logger";
+import { attachWatchProviders } from "@/lib/services/watch-providers";
 
 export async function GET(request: NextRequest) {
   const cookieStore = await cookies();
@@ -44,8 +46,20 @@ export async function GET(request: NextRequest) {
     const itemsMap = new Map<string, MediaItem>();
     await Promise.all(ids.map(async (id: string) => {
         try {
-            const item = await provider.getItemDetails(id, auth, { includeUserState: true });
-            if (item) itemsMap.set(id, item);
+            // Hybrid decks store tmdb:-prefixed ids for streaming-only items
+            const { providerType } = resolveItemSource(id, auth.provider);
+            const itemProvider = providerType === auth.provider ? provider : getMediaProvider(providerType);
+            // TMDB needs the typed id to know movie from series; other providers take the bare one.
+            const item = await itemProvider.getItemDetails(detailsIdFor(id, providerType), auth, { includeUserState: true });
+            if (item) {
+                item.Id = id; // keep the prefixed id so DB rows keep matching
+                // Enriched even though a library row does not *draw* its services: this list also
+                // seeds the detail sheet's cache (same query key, `initialData` is the row and
+                // `refetchOnMount` is off for the app), so the sheet's "Available On" section needs
+                // the providers to be here.
+                await attachWatchProviders(item, auth);
+                itemsMap.set(id, item);
+            }
         } catch (error) {
             logger.error(`Failed to fetch details for ${id}`, error);
         }
@@ -74,7 +88,7 @@ export async function GET(request: NextRequest) {
         );
     }
 
-    let merged: MergedLike[] = likesResult.map((likeData: Like) => {
+    const merged: MergedLike[] = likesResult.map((likeData: Like) => {
         const item = itemsMap.get(likeData.externalId);
         if (!item) return null;
 

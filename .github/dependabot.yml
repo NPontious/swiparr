@@ -19,8 +19,20 @@ updates:
       - "webpack"               # Stable major version
       - "react"                 # Framework core, test before updating
       - "react-dom"             # Framework core, test before updating
-      - "next"                  # Framework core, test before updating
+      # `next` is deliberately NOT ignored wholesale: it carries security patches
+      # inside a major (16.1.6 -> 16.4.6 closed two criticals) and the ignore list
+      # was why the shipped image sat on a vulnerable version. Majors still wait
+      # for a human.
+      - dependency-name: "next"
+        versions: [">=17"]
       - "drizzle-kit"           # Database tool, careful updates
+      # esbuild resolves to two copies: drizzle-kit pulls 0.18.20 through the
+      # deprecated @esbuild-kit/core-utils chain, and tsx pulls a current one for
+      # its own transform. Dependabot cannot find a patched path for 0.18.20, so
+      # without this line the whole update run errors out and no other PR opens
+      # (proved 2026-11-29). Neither copy is in the image — Next bundles its own.
+      # Remove once drizzle-kit drops @esbuild-kit.
+      - dependency-name: "esbuild"
     target-branch: "develop"
     versioning-strategy: increase
     allow:

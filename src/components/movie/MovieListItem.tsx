@@ -1,17 +1,30 @@
 "use client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Play, Star, Calendar, HeartOff, Clock, Bookmark, Percent } from "lucide-react";
+import {
+  Play,
+  Star,
+  CalendarBlank,
+  Heart,
+  Clock,
+  Bookmark,
+  Percent,
+} from "@phosphor-icons/react/dist/ssr";
 import { cn, ticksToTime } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 import Link from "next/link";
 import { OptimizedImage } from "@/components/ui/optimized-image";
 import { UserAvatarList } from "../session/UserAvatarList";
+import { ProviderStrip } from "@/components/media/ProviderStrip";
 import { MergedLike } from "@/types";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useMovieActions } from "@/hooks/use-movie-actions";
-import { getProviderDetailsUrl } from "@/lib/provider-links";
+import { useQueryClient } from "@tanstack/react-query";
+import { movieDetailQueryOptions } from "@/hooks/api/use-movie-detail";
+import { detailsServerUrl, getProviderDetailsUrl } from "@/lib/provider-links";
+import { isTmdbSourcedId } from "@/lib/providers/item-source";
 import { useSession } from "@/hooks/api";
+import type { ReactNode } from "react";
 
 
 interface MovieListItemProps {
@@ -23,7 +36,7 @@ interface MovieListItemProps {
 
 
 export function MovieListItem({ movie, onClick, variant = "full", isLiked }: MovieListItemProps) {
-  const { capabilities, serverPublicUrl, provider: runtimeProvider, radarrUrl, sonarrUrl } = useRuntimeConfig();
+  const { capabilities, serverPublicUrl: runtimeServerUrl, provider: runtimeProvider } = useRuntimeConfig();
 
   const { data: sessionStatus } = useSession();
 
@@ -39,25 +52,37 @@ export function MovieListItem({ movie, onClick, variant = "full", isLiked }: Mov
   } = useMovieActions(movie, { isLiked, includeUserState: true });
 
   const currentMovie = syncedMovie ? { ...movie, ...syncedMovie } : movie;
+  // Hybrid decks contain tmdb:-prefixed streaming-only items: no play link, no watchlist
+  const isStreamingOnly = isTmdbSourcedId(currentMovie.Id);
+  // A row is EITHER a title you own — Play, no services — OR a streaming-only title, which has no
+  // file to play and shows where it streams instead. Availability for a library title is the detail
+  // sheet's job ("Available On"), so a list row never draws both. The likes payload still carries
+  // the services (it seeds the sheet's cache), which is why the gate is `isStreamingOnly` and not
+  // "does this row know its providers".
+  //
+  // The strip reads the ROW's payload, never the merged item: the item sync that follows a
+  // favourite answers with `WatchProviders` even for a library title, which is what made a logo
+  // appear under the finger and vanish again on the next reload.
+  const listProviders = movie.WatchProviders ?? [];
+  const hasPlayLink = capabilities.requiresServerUrl && !sessionStatus?.isGuest && !isStreamingOnly;
+  const showStrip = capabilities.hasStreamingSettings && isStreamingOnly && listProviders.length > 0;
   const activeProvider = sessionStatus?.provider || runtimeProvider;
-  
-  let detailsUrl = "";
-  if (currentMovie.resolvedProvider === 'tmdb' || currentMovie.sourceProvider === 'tmdb') {
-    if (currentMovie.Type === "Movie" && radarrUrl) {
-      detailsUrl = `${radarrUrl}/add/new?term=tmdb:${currentMovie.Id}`;
-    } else if (currentMovie.Type === "Series" && sonarrUrl) {
-      detailsUrl = `${sonarrUrl}/add/new?term=tmdb:${currentMovie.Id}`;
-    } else {
-      detailsUrl = `https://www.themoviedb.org/${currentMovie.Type === 'Movie' ? 'movie' : 'tv'}/${currentMovie.Id}`;
-    }
-  } else {
-    detailsUrl = getProviderDetailsUrl({
-      provider: activeProvider,
-      serverPublicUrl,
-      machineId: sessionStatus?.machineId,
-      itemId: currentMovie.Id,
-    });
-  }
+  // Same order as the detail sheet: the session's server, then the instance URL (#99).
+  const serverPublicUrl = detailsServerUrl(sessionStatus?.serverUrl, runtimeServerUrl);
+  const detailsUrl = getProviderDetailsUrl({
+    provider: activeProvider,
+    serverPublicUrl,
+    machineId: sessionStatus?.machineId,
+    itemId: currentMovie.Id,
+  });
+
+  // The list is the way into the detail sheet: warm the query on intent so the sheet
+  // opens with content instead of swapping a skeleton in mid-slide.
+  const queryClient = useQueryClient();
+  const prefetchDetails = () => {
+    if (isStreamingOnly) return;
+    void queryClient.prefetchQuery(movieDetailQueryOptions(currentMovie.Id, movie.sessionCode));
+  };
 
   const swipeDate = (() => {
     if (!currentMovie.swipedAt) return null;
@@ -78,9 +103,43 @@ export function MovieListItem({ movie, onClick, variant = "full", isLiked }: Mov
     ? (isRottenTomatoes ? Math.round(currentMovie.CommunityRating * 10) : currentMovie.CommunityRating.toFixed(1))
     : null;
 
+  const metaParts: { key: string; node: ReactNode }[] = [];
+  if (currentMovie.ProductionYear) {
+    metaParts.push({ key: "year", node: <span>{currentMovie.ProductionYear}</span> });
+  }
+  if (ratingDisplay !== null) {
+    metaParts.push({
+      key: "rating",
+      node: (
+        <span className="flex items-center">
+          {isRottenTomatoes ? <Percent weight="fill" className="size-2.5 mr-0.5 mb-px" /> : <Star weight="fill" className="size-2.5 mr-0.5 mb-px" />}
+          {ratingDisplay}{isRottenTomatoes ? "%" : ""}
+        </span>
+      ),
+    });
+  }
+  // A series has no runtime; its third value is the season count.
+  if (currentMovie.Kind === "series" && currentMovie.SeasonCount) {
+    metaParts.push({
+      key: "seasons",
+      node: <span>{currentMovie.SeasonCount} season{currentMovie.SeasonCount === 1 ? "" : "s"}</span>,
+    });
+  } else if (currentMovie.RunTimeTicks) {
+    metaParts.push({
+      key: "runtime",
+      node: (
+        <span className="flex items-center">
+          <Clock className="size-2.5 mr-0.5 mb-px" /> {ticksToTime(currentMovie.RunTimeTicks)}
+        </span>
+      ),
+    });
+  }
+
   return (
     <div
       onClick={onClick}
+      onPointerEnter={prefetchDetails}
+      onFocus={prefetchDetails}
       className={cn(
         "flex gap-4 mb-4 p-3 rounded-lg border transition-colors cursor-pointer bg-card border-border",
       )}
@@ -91,8 +150,8 @@ export function MovieListItem({ movie, onClick, variant = "full", isLiked }: Mov
       )}>
         <OptimizedImage
           src={currentMovie.ImageTags?.Primary 
-            ? `/api/media/image/${currentMovie.Id}?tag=${currentMovie.ImageTags?.Primary}${currentMovie.resolvedProvider ? `&provider=${currentMovie.resolvedProvider}` : ''}`
-            : `/api/media/image/${currentMovie.Id}${currentMovie.resolvedProvider ? `?provider=${currentMovie.resolvedProvider}` : ''}`
+            ? `/api/media/image/${currentMovie.Id}?tag=${currentMovie.ImageTags?.Primary}`
+            : `/api/media/image/${currentMovie.Id}`
           }
           alt={currentMovie.Name}
           externalId={currentMovie.Id}
@@ -114,25 +173,19 @@ export function MovieListItem({ movie, onClick, variant = "full", isLiked }: Mov
       <div className="flex flex-col justify-between flex-1 py-0.5 min-w-0">
         <div>
           <h3 className={cn(
-            "font-bold line-clamp-2 leading-tight mb-1 text-foreground",
+            "font-sans font-bold line-clamp-2 leading-tight mb-1 text-foreground",
           )}>
             {currentMovie.Name}
           </h3>
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground h-6">
-            <span>{currentMovie.ProductionYear}</span>
-            {!!currentMovie.CommunityRating && '•'}
-            {!!currentMovie.CommunityRating && ratingDisplay !== null && (
-              <span className="flex items-center">
-                {isRottenTomatoes ? <Percent className="size-2.5 mr-0.5 mb-px" /> : <Star className="size-2.5 mr-0.5 mb-px" />}
-                {ratingDisplay}{isRottenTomatoes ? "%" : ""}
+            {/* Separators are inserted between values, never after them: a series has no runtime,
+                and the old fixed "•" left a bullet dangling at the end of every show. */}
+            {metaParts.map((part, index) => (
+              <span key={part.key} className="flex items-center gap-1.5">
+                {index > 0 && <span aria-hidden>•</span>}
+                {part.node}
               </span>
-            )}
-            •
-            {!!currentMovie.RunTimeTicks && (
-              <span className="flex items-center">
-                <Clock className="size-2.5 mr-0.5 mb-px" /> {ticksToTime(currentMovie.RunTimeTicks)}
-              </span>
-            )}
+            ))}
             <div className="ml-auto">
               {currentMovie.sessionCode && currentMovie.likedBy && currentMovie.likedBy.length > 0 && (
                 <UserAvatarList
@@ -149,77 +202,67 @@ export function MovieListItem({ movie, onClick, variant = "full", isLiked }: Mov
           {/* Only show date in full view */}
           {currentMovie.swipedAt && (
             <div className="text-xs text-muted-foreground flex items-center">
-              <Calendar className="size-2.5 mr-1 mb-0.5" />
+              <CalendarBlank className="size-2.5 mr-1 mb-0.5" />
               {formattedDateText}
             </div>
           )}
 
-          <div className="flex gap-2">
-            {capabilities.requiresServerUrl && !sessionStatus?.isGuest && <Link href={detailsUrl} onClick={e => e.stopPropagation()} target="_blank" className="flex-1">
-              <Button
-                size="sm"
-                variant="secondary"
-                className={cn(
-                  "h-7 text-xs w-full",
-                )}
-              >
-                {(currentMovie.resolvedProvider === 'tmdb' || currentMovie.sourceProvider === 'tmdb') ? (
-                  <>
-                    <Bookmark className={cn("mr-2 w-2 h-2")} />
-                    {(currentMovie.Type === 'Movie' && radarrUrl) || (currentMovie.Type === 'Series' && sonarrUrl) ? 'Add' : 'View'}
-                  </>
-                ) : (
-                  <>
-                    <Play className={cn("mr-2 w-2 h-2")} />
-                    Play
-                  </>
-                )}
-              </Button>
-            </Link>}
-            {capabilities.hasStreamingSettings && <div className="flex flex-1 flex-row gap-2 items-center">
-              {currentMovie.WatchProviders?.slice(0, 10).map((provider) => (
-                <OptimizedImage
-                  key={provider.Id}
-                  src={`https://image.tmdb.org/t/p/w92${provider.LogoPath}`}
-                  alt={provider.Name}
-                  className="object-cover rounded-xs"
-                  unoptimized
-                  width={20}
-                  height={20}
+          {/* Two groups, never one wrapping row: the action (Play or the service strip) takes the
+              space on the left, the state icons are pinned right — flush right in every
+              combination, including a TMDB-only row that has no Play button to push them. */}
+          <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {hasPlayLink && <Link href={detailsUrl} onClick={e => e.stopPropagation()} className="min-w-0 flex-1">
+
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className={cn(
+                    "h-7 text-xs w-full",
+                  )}
+                >
+                  <Play className={cn("mr-2 w-2 h-2")} />
+                  Play
+                </Button>
+              </Link>
+              }
+              {showStrip && (
+                <ProviderStrip
+                  providers={listProviders}
+                  // No Play button — a streaming-only row. The services take the width the state
+                  // icons leave and fold whatever does not fit into `+N`.
+                  className="min-w-0 flex-1"
                 />
-              ))}
-              {currentMovie.WatchProviders && currentMovie.WatchProviders.length > 10 && (
-                <span className="text-[10px] text-muted-foreground font-medium">
-                  +{currentMovie.WatchProviders.length - 10}
-                </span>
               )}
-            </div>}
-            {!sessionStatus?.isGuest && capabilities.hasAuth && capabilities.hasWatchlist && (
-              <Button
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              {!sessionStatus?.isGuest && capabilities.hasAuth && capabilities.hasWatchlist && !isStreamingOnly && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className={cn(
+                    "h-7 w-7 p-0 text-muted-foreground hover:bg-muted",
+                    isInList && "text-primary"
+                  )}
+                  onClick={handleToggleWatchlist}
+                  disabled={isTogglingWatchlist}
+                >
+                  {useWatchlist ?
+                    <Bookmark weight={isInList ? "fill" : "regular"} className="w-4 h-4" />
+                    : <Star weight={isInList ? "fill" : "regular"} className="w-4 h-4" />
+                  }
+                </Button>
+              )}
+              {(isLikedByMe || isLiked) && <Button
                 size="sm"
                 variant="ghost"
-                className={cn(
-                  "h-7 w-7 p-0 text-muted-foreground hover:bg-muted",
-                  isInList && "text-primary"
-                )}
-                onClick={handleToggleWatchlist}
-                disabled={isTogglingWatchlist}
+                className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground hover:bg-muted"
+                onClick={handleUnlike}
+                disabled={isUnliking}
               >
-                {useWatchlist ?
-                  <Bookmark className={cn("w-4 h-4", isInList && "fill-foreground")} />
-                  : <Star className={cn("w-4 h-4", isInList && "fill-foreground")} />
-                }
-              </Button>
-            )}
-            {(isLikedByMe || isLiked) && <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-              onClick={handleUnlike}
-              disabled={isUnliking}
-            >
-              <HeartOff className="w-3.5 h-3.5" />
-            </Button>}
+                <Heart weight="fill" className="w-3.5 h-3.5 text-foreground" />
+              </Button>}
+            </div>
           </div>
         </div>
       </div>

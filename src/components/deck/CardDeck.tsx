@@ -5,25 +5,33 @@ import { SwipeCard, TinderCardHandle } from "./SwipeCard";
 import { useMovieDetail } from "../movie/MovieDetailProvider";
 import { UserAvatarList } from "../session/UserAvatarList";
 import { FilterDrawer } from "./FilterDrawer";
-import { MatchOverlay } from "./MatchOverlay";
+import { MatchTakeover } from "./MatchTakeover";
 import { useHotkeys } from "react-hotkeys-hook";
 import { DeckControls } from "./DeckControls";
+import { DeckHints } from "./DeckHints";
 import { DeckEmpty } from "./DeckEmpty";
 import { DeckError } from "./DeckError";
 import { DeckLoading } from "./DeckLoading";
 import { toast } from "sonner";
 import { getErrorMessage } from "@/lib/utils";
-import { 
+import {
   useSession, 
   useDeck, 
   useStats, 
   useMembers, 
   useSwipe, 
   useUndoSwipe, 
-  useUpdateSession 
+  useUpdateSession,
+  useUserSettings
 } from "@/hooks/api";
+import { useRuntimeConfig } from "@/lib/runtime-config";
+import { hasAppliedFilters as deckHasAppliedFilters } from "@/lib/filters";
+import { isSpoilerRisk } from "@/lib/media-kind";
+import { dequeueMatch, enqueueMatch } from "@/lib/match-queue";
 import { useBackgroundStore } from "@/lib/background-store";
 import { ProviderType } from "@/lib/providers/types";
+import { useQueryClient } from "@tanstack/react-query";
+import { movieDetailQueryOptions } from "@/hooks/api/use-movie-detail";
 
 export function CardDeck() {
 
@@ -51,6 +59,8 @@ export function CardDeck() {
     return deckData?.pages.flatMap(page => page.items) || [];
   }, [deckData]);
   const { data: members } = useMembers();
+  const { capabilities } = useRuntimeConfig();
+  const { data: userSettings } = useUserSettings();
   
   const swipeMutation = useSwipe();
   const undoSwipeMutation = useUndoSwipe();
@@ -62,7 +72,10 @@ export function CardDeck() {
   const [lastSwipe, setLastSwipe] = useState<{ id: string; direction: "left" | "right" } | null>(null);
   const [rewindingId, setRewindingId] = useState<{ id: string; direction: "left" | "right" } | null>(null);
   const [displayDeck, setDisplayDeck] = useState<MediaItem[]>([]);
-  const [matchedItem, setMatchedItem] = useState<MediaItem | null>(null);
+  // A fast group can produce several matches before the first is dismissed; a
+  // single slot used to drop the second one silently.
+  const [matchQueue, setMatchQueue] = useState<MediaItem[]>([]);
+  const currentMatch = matchQueue[0] ?? null;
 
   const { setBackgroundItem } = useBackgroundStore();
 
@@ -94,7 +107,7 @@ export function CardDeck() {
     }
   }, [sessionCode, filtersJson, settingsHash, deck, isLoading]);
 
-  // Update displayDeck when new items are fetched or filters change
+   // Update displayDeck when new items are fetched or filters change
   useEffect(() => {
     if (deck && Array.isArray(deck) && !isLoading) {
       if (isTransitioning) {
@@ -106,16 +119,8 @@ export function CardDeck() {
         setIsTransitioning(false);
       } else {
         // Normal pagination or data update within the same mode
+        // If we are in the middle of a transition but deck changed, it's likely the new data
         setDisplayDeck((prev) => {
-          if (deck.length === 0) {
-              // The API explicitly returned 0 items for this query.
-              // We MUST clear the deck so we don't display items from the old filter.
-              setRemovedIds([]);
-              swipedIdsRef.current.clear();
-              setLastSwipe(null);
-              return [];
-          }
-
           // If the deck is completely different (e.g. session change), reset instead of append
           // We detect this by checking if there's any overlap in the first few items
           const currentFirstId = prev[0]?.Id;
@@ -123,6 +128,7 @@ export function CardDeck() {
           
           if (prev.length > 0 && newFirstId && !deck.some(item => item.Id === currentFirstId) && !prev.some(item => item.Id === newFirstId)) {
             // Deck seems entirely new, reset state
+            // Use setTimeout to avoid state updates during render if needed, but here it's inside an effect
             setRemovedIds([]);
             swipedIdsRef.current.clear();
             setLastSwipe(null);
@@ -131,7 +137,6 @@ export function CardDeck() {
 
           const existingIds = new Set(prev.map((i) => i.Id));
           const newItems = deck.filter((item) => !existingIds.has(item.Id));
-          // If we just fetched the EXACT same items (e.g. background refetch), return prev to avoid re-rendering
           if (newItems.length === 0) return prev;
           return [...prev, ...newItems];
         });
@@ -142,13 +147,6 @@ export function CardDeck() {
   // Fallback to clear transition state if data is already there but effect didn't catch it
   useEffect(() => {
     if (isTransitioning && deckData && !isLoading) {
-      if (deckData?.pages?.[0]?.items?.length === 0) {
-        // If the new query literally returned 0 items, we must clear the deck!
-        setDisplayDeck([]);
-        setRemovedIds([]);
-        swipedIdsRef.current.clear();
-        setLastSwipe(null);
-      }
       setIsTransitioning(false);
     }
   }, [isTransitioning, deckData, isLoading]);
@@ -169,34 +167,23 @@ export function CardDeck() {
   };
 
   const hasAppliedFilters = useMemo(() => {
+    // One definition, shared with the drawer (`src/lib/filters.ts`): the dot shows
+    // when the stored filters narrow the deck. It used to light up for a sort the
+    // hybrid deck had forced on itself, which is not a user choice.
     if (!sessionStatus?.filters) return false;
-    const {
-      genres,
-      excludedGenres,
-      yearRange,
-      minCommunityRating,
-      officialRatings,
-      excludedOfficialRatings,
-      runtimeRange,
-      themes,
-      excludedThemes,
-      sortBy,
-      tmdbLanguages
-    } = sessionStatus.filters;
-    const hasNonDefaultLanguages = !!(tmdbLanguages && tmdbLanguages.length > 0);
-    const defaultSort = sessionStatus?.provider === ProviderType.TMDB ? "Popular" : "Trending";
-    return (genres && genres.length > 0) || 
-           (excludedGenres && excludedGenres.length > 0) ||
-           (minCommunityRating !== undefined && minCommunityRating > 0) || 
-           (yearRange !== undefined) || 
-           (officialRatings && officialRatings.length > 0) || 
-           (excludedOfficialRatings && excludedOfficialRatings.length > 0) ||
-           (runtimeRange !== undefined) ||
-           (themes && themes.length > 0) ||
-           (excludedThemes && excludedThemes.length > 0) ||
-           (sortBy !== undefined && sortBy !== defaultSort) ||
-           hasNonDefaultLanguages;
-  }, [sessionStatus?.filters]);
+    return deckHasAppliedFilters(sessionStatus.filters, {
+      hasSeries: capabilities.hasSeries,
+      hybridCapable:
+        capabilities.hasStreamingSettings && sessionStatus.provider === ProviderType.JELLYFIN,
+      defaultSort: sessionStatus.provider === ProviderType.TMDB ? "Popular" : "Trending",
+      // The dot only asks whether a stored value is a narrowing, so the library's
+      // real year bounds are not needed: a stored range is always a choice.
+      minYear: 1900,
+      maxYear: new Date().getFullYear(),
+      availableWatchProviderIds: [],
+      settingsWatchProviders: userSettings?.watchProviders ?? [],
+    });
+  }, [sessionStatus, capabilities, userSettings]);
 
   const onSwipe = useCallback((id: string, direction: "left" | "right") => {
     // Check limits
@@ -226,10 +213,10 @@ export function CardDeck() {
     swipeMutation.mutate({ itemId: id, direction, item }, {
       onSuccess: (data) => {
         if (data.isMatch) {
-          setMatchedItem({
+          setMatchQueue((queue) => enqueueMatch(queue, {
             ...item,
             likedBy: data.likedBy
-          });
+          }));
         } else if (data.matchBlockedByLimit) {
           toast.error("Match not registered", {
             description: "Max number of matches reached",
@@ -262,7 +249,9 @@ export function CardDeck() {
 
   useEffect(() => {
     const topItem = activeDeck[0];
-    if (topItem) {
+    // A masked episode must not leak through the backdrop either: the blurred
+    // still is the same frame the card is hiding.
+    if (topItem && !isSpoilerRisk(topItem)) {
       setBackgroundItem({ id: topItem.Id, blurDataURL: topItem.BlurDataURL });
     } else {
       setBackgroundItem(null);
@@ -309,9 +298,47 @@ export function CardDeck() {
     setIsFilterOpen(false);
   };
 
-  useHotkeys("left", () => handleSwipeAction("left"), { enabled: !isFilterOpen && activeDeck.length > 0 });
-  useHotkeys("right", () => handleSwipeAction("right"), { enabled: !isFilterOpen && activeDeck.length > 0 });
-  useHotkeys("up", () => activeDeck[0] && openMovie(activeDeck[0].Id, { showLikedBy: false, sessionCode, provider: activeDeck[0].resolvedProvider }), { enabled: !isFilterOpen && activeDeck.length > 0 });
+  // Keyboard: every key the User Guide prints must exist here. A dialog owns the
+  // keyboard while it is open (detail sheet, settings, the guide), otherwise a stray
+  // `d` would like a card the reader cannot see.
+  const deckReady = !isFilterOpen && activeDeck.length > 0;
+  const whenNoDialog = (action: () => void) => () => {
+    if (typeof document !== "undefined" && document.querySelector('[role="dialog"][data-state="open"]')) return;
+    action();
+  };
+
+  useHotkeys("left", whenNoDialog(() => handleSwipeAction("left")), { enabled: deckReady });
+  useHotkeys("right", whenNoDialog(() => handleSwipeAction("right")), { enabled: deckReady });
+  useHotkeys("a", whenNoDialog(() => handleSwipeAction("left")), { enabled: deckReady });
+  useHotkeys("d", whenNoDialog(() => handleSwipeAction("right")), { enabled: deckReady });
+  useHotkeys("r, backspace", whenNoDialog(() => { void rewind(); }), { enabled: !isFilterOpen && !!lastSwipe });
+  useHotkeys("enter, space", whenNoDialog(() => activeDeck[0] &&
+    openMovie(activeDeck[0].Id, { showLikedBy: false, sessionCode })), { enabled: deckReady });
+  // F opens the drawer; Escape (Radix) closes it, so the key never has to toggle
+  // something the reader cannot currently see.
+  useHotkeys("f", whenNoDialog(() => setIsFilterOpen(true)), { enabled: deckReady });
+  useHotkeys("up", whenNoDialog(() => activeDeck[0] &&
+    openMovie(activeDeck[0].Id, { showLikedBy: false, sessionCode })), { enabled: deckReady });
+
+  /**
+   * The top card is the one that gets opened. Warm its detail at idle so the sheet
+   * opens with content instead of repainting a full-height subtree mid-slide.
+   */
+  const queryClient = useQueryClient();
+  const topCardId = activeDeck[0]?.Id;
+  useEffect(() => {
+    if (!topCardId) return;
+    const prefetch = () => {
+      void queryClient.prefetchQuery(movieDetailQueryOptions(topCardId, sessionCode));
+    };
+    const idle = typeof window.requestIdleCallback === "function"
+      ? window.requestIdleCallback(prefetch, { timeout: 2500 })
+      : window.setTimeout(prefetch, 800);
+    return () => {
+      if (typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(idle as number);
+      else window.clearTimeout(idle as number);
+    };
+  }, [topCardId, sessionCode, queryClient]);
 
   if (isLoadingSession || isTransitioning || (activeDeck.length === 0 && (isLoading || isFetchingNextPage))) {
     return <DeckLoading />;
@@ -341,7 +368,7 @@ export function CardDeck() {
       ) : <div className="h-8.75" />}
       <div className="relative w-full h-[68svh] flex justify-center items-center select-none">
         {activeDeck.length === 0 ? (
-          <DeckEmpty onRefresh={() => {
+          <DeckEmpty deckMode={sessionFilters?.deckMode} onRefresh={() => {
             setRemovedIds([]);
             swipedIdsRef.current.clear();
             setDisplayDeck([]);
@@ -363,7 +390,7 @@ export function CardDeck() {
                   index={zIndex}
                    onSwipe={onSwipe}
                    onCardLeftScreen={onCardLeftScreen}
-                   onClick={() => openMovie(item.Id, { showLikedBy: false, sessionCode, provider: item.resolvedProvider })}
+                   onClick={() => openMovie(item.Id, { showLikedBy: false, sessionCode })}
                    preventSwipe={prevent}
                  />
               );
@@ -383,11 +410,21 @@ export function CardDeck() {
         rightSwipesRemaining={rightSwipesRemaining}
       />
 
-      <MatchOverlay
-        item={matchedItem}
-        sessionCode={sessionCode}
-        onClose={() => setMatchedItem(null)}
-      />
+      <div className="mt-3 w-full">
+        <DeckHints />
+      </div>
+
+      {currentMatch && (
+        <MatchTakeover
+          item={currentMatch}
+          sessionCode={sessionCode}
+          onContinue={() => setMatchQueue(dequeueMatch)}
+          onOpenDetails={() => {
+            openMovie(currentMatch.Id, { sessionCode });
+            setMatchQueue(dequeueMatch);
+          }}
+        />
+      )}
 
       <FilterDrawer
         open={isFilterOpen}

@@ -7,8 +7,8 @@ import { cookies } from "next/headers";
 import { SessionData } from "@/types";
 import { AuthService } from "@/lib/services/auth-service";
 import { getMediaProvider } from "@/lib/providers/factory";
+import { detailsIdFor, resolveItemSource } from "@/lib/providers/item-source";
 import { handleApiError } from "@/lib/api-utils";
-import { ProviderType } from "@/lib/providers/types";
 
 export async function GET(request: NextRequest) {
   const cookieStore = await cookies();
@@ -33,19 +33,15 @@ export async function GET(request: NextRequest) {
 
     const ids = matches.map((m: any) => m.externalId);
     
-    const tmdbProvider = getMediaProvider(ProviderType.TMDB);
-
     const itemsPromises = ids.map(async (id: any) => {
         try {
-            return await provider.getItemDetails(id, auth, { includeUserState: true });
+            // Hybrid decks store tmdb:-prefixed ids for streaming-only items
+            const { providerType } = resolveItemSource(id, auth.provider);
+            const itemProvider = providerType === auth.provider ? provider : getMediaProvider(providerType);
+            const item = await itemProvider.getItemDetails(detailsIdFor(id, providerType), auth, { includeUserState: true });
+            item.Id = id; // keep the prefixed id so likedBy mapping below matches DB rows
+            return item;
         } catch (error) {
-            try {
-                if (auth.provider !== ProviderType.TMDB) {
-                    return await tmdbProvider.getItemDetails(id, auth, { includeUserState: true });
-                }
-            } catch (tmdbError) {
-                return null;
-            }
             return null;
         }
     });

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { VirtuosoGrid } from "react-virtuoso";
 import {
   Drawer,
@@ -12,7 +12,13 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
 import { Slider } from "@/components/ui/slider";
 import { Filters } from "@/types";
-import { RotateCcw, Star, Check, Search, X } from "lucide-react";
+import {
+  ArrowCounterClockwise,
+  Star,
+  Check,
+  MagnifyingGlass,
+  X,
+} from "@phosphor-icons/react/dist/ssr";
 import { Label } from "@/components/ui/label";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
@@ -34,6 +40,21 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 
+import {
+  HYBRID_SORT,
+  RUNTIME_MAX,
+  effectiveDefaultSort,
+  filtersFromState,
+  hybridMergeActive,
+  isFilterNoOp,
+  resolveFilterState,
+  stableFiltersKey,
+  type FilterContext,
+  type FilterState,
+} from "@/lib/filters";
+import { HybridTooltip, HybridTooltipTrigger, HybridTooltipContent } from "@/components/ui/hybrid-tooltip";
+import type { DeckMode } from "@/types/session";
+
 interface FilterDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -43,6 +64,17 @@ interface FilterDrawerProps {
 
 
 export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: FilterDrawerProps) {
+  /**
+   * The Media section is two toggles plus filters, not a mode picker: which kinds
+   * are in the deck, and — when shows are included — whether a card is a whole
+   * show or a single episode. `deckMode` used to be a five-way choice here; it is
+   * now derived from these (see `deriveDeckMode`) so the server contract is
+   * unchanged while the UI expresses relationships instead of exclusivity.
+   */
+  const [mediaKinds, setMediaKinds] = useState<("movie" | "series")[]>(["movie"]);
+  const [showUnit, setShowUnit] = useState<"series" | "episode">("series");
+  const [seriesStatus, setSeriesStatus] = useState<("continuing" | "ended")[]>([]);
+  const [watchingOnly, setWatchingOnly] = useState(false);
   const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
   const [excludedGenres, setExcludedGenres] = useState<string[]>([]);
   const [genreFilterMode, setGenreFilterMode] = useState<"include" | "exclude">("include");
@@ -55,22 +87,21 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
   const [themeFilterMode, setThemeFilterMode] = useState<"include" | "exclude">("include");
   const [selectedLanguages, setSelectedLanguages] = useState<string[]>(DEFAULT_LANGUAGES);
   const [showAllLanguages, setShowAllLanguages] = useState(false);
-  const [mediaType, setMediaType] = useState<"movie" | "tv" | "both">("movie");
-  const [providerFilter, setProviderFilter] = useState<"library" | "tmdb" | "both">("both");
   const [sortBy, setSortBy] = useState<string>("Trending");
   const [unplayedOnly, setUnplayedOnly] = useState<boolean>(true);
   const [yearRange, setYearRange] = useState<[number, number]>([1900, new Date().getFullYear()]);
-  const [runtimeRange, setRuntimeRange] = useState<[number, number]>([0, 240]);
+  const [runtimeRange, setRuntimeRange] = useState<[number, number]>([0, RUNTIME_MAX]);
   const [minRating, setMinRating] = useState<number>(0);
   const [providersScrollParent, setProvidersScrollParent] = useState<HTMLElement | null>(null);
   const [providerSearch, setProviderSearch] = useState<string>("");
 
   const { data: session } = useSession();
   const defaultSort = session?.provider === ProviderType.TMDB ? "Popular" : "Trending"; // Popular works better with TMDB
-  const isTmdb = session?.provider === ProviderType.TMDB || session?.provider === ProviderType.JELLYFIN || session?.provider === ProviderType.EMBY;
+  const isTmdb = session?.provider === ProviderType.TMDB;
   const { capabilities, tmdbDefaultRegion } = useRuntimeConfig();
   const { data: userSettings } = useUserSettings();
-  const watchRegion = (session?.provider === ProviderType.TMDB || session?.provider === ProviderType.JELLYFIN || session?.provider === ProviderType.EMBY) ? (userSettings?.watchRegion || tmdbDefaultRegion) : undefined;
+  // Any provider with streaming settings (TMDB, or Jellyfin in hybrid mode) has a watch region
+  const watchRegion = capabilities.hasStreamingSettings ? (userSettings?.watchRegion || tmdbDefaultRegion) : undefined;
 
   const { genres, years, ratings, isLoading: isLoadingFilters } = useFilters(open, watchRegion);
   const { data: themes = [], isLoading: isLoadingThemes } = useThemes(open);
@@ -99,118 +130,148 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
     return yearNums.length > 0 ? Math.max(...yearNums) : new Date().getFullYear();
   }, [years]);
 
+  /**
+   * Everything the drawer's defaults depend on. `src/lib/filters.ts` owns the two
+   * conversions (stored -> state -> payload); this is only the instance's facts.
+   */
+  const filterContext = useMemo<FilterContext>(() => ({
+    hasSeries: capabilities.hasSeries,
+    // The server merges catalogues only for a library provider with a TMDB token
+    // (media-service `isHybridCapable`); capability alone is not the merge.
+    hybridCapable: capabilities.hasStreamingSettings && session?.provider === ProviderType.JELLYFIN,
+    defaultSort,
+    minYear: minYearLimit,
+    maxYear: maxYearLimit,
+    availableWatchProviderIds,
+    settingsWatchProviders: userSettings?.watchProviders ?? [],
+  }), [
+    capabilities.hasSeries,
+    capabilities.hasStreamingSettings,
+    session?.provider,
+    defaultSort,
+    minYearLimit,
+    maxYearLimit,
+    availableWatchProviderIds,
+    userSettings?.watchProviders,
+  ]);
+
+  /**
+   * Hybrid = a merge that will actually run. It was computed from the services
+   * *available* in the region before, so a plain Jellyfin deck with a TMDB token
+   * believed it was hybrid, hid every sort but Random, and forced Random into the
+   * saved filters. Selecting a service is what starts a merge.
+   */
+  const hybridMerge = hybridMergeActive(filterContext, selectedWatchProviders);
+  const sortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders);
+
+  /**
+   * A sort that was only its mode's default follows the mode; a real choice stays.
+   * Selecting or clearing services flips the merge on and off, and the locked
+   * "Random" used to survive the flip and be stored as if the user had picked it.
+   */
+  const sortForSelection = (nextSelection: string[], currentSort: string) => {
+    const previousDefault = effectiveDefaultSort(filterContext, selectedWatchProviders);
+    const upcomingDefault = effectiveDefaultSort(filterContext, nextSelection);
+    return currentSort === previousDefault ? upcomingDefault : currentSort;
+  };
 
   const sortOptions = useMemo(() => {
+    if (hybridMerge) return [HYBRID_SORT];
     return [
-      defaultSort,
-      ...SORT_OPTIONS.filter(option => option !== defaultSort)
+      sortDefault,
+      ...SORT_OPTIONS.filter(option => option !== sortDefault)
     ];
-  }, [defaultSort]);
+  }, [sortDefault, hybridMerge]);
+
+  /**
+   * Applied once per opening, never while the user is editing: the effect used to
+   * depend on `currentFilters` by identity, and CardDeck hands it a fresh
+   * `{ genres: [] }` fallback on every render, so any unrelated re-render of the
+   * deck reset the drawer under the user's fingers.
+   */
+  const initialisedFor = useRef<string | null>(null);
+  const appliedState = (next: FilterState) => {
+    setSelectedGenres(next.genres);
+    setExcludedGenres(next.excludedGenres);
+    setGenreFilterMode(next.genreMode);
+    setSelectedRatings(next.ratings);
+    setExcludedRatings(next.excludedRatings);
+    setRatingFilterMode(next.ratingMode);
+    setSelectedWatchProviders(next.watchProviders);
+    setSelectedThemes(next.themes);
+    setExcludedThemes(next.excludedThemes);
+    setThemeFilterMode(next.themeMode);
+    setSelectedLanguages(next.languages);
+    setSortBy(next.sortBy);
+    setUnplayedOnly(next.unplayedOnly);
+    setYearRange(next.yearRange);
+    setRuntimeRange(next.runtimeRange);
+    setMinRating(next.minRating);
+    setMediaKinds(next.mediaKinds);
+    setShowUnit(next.showUnit);
+    setSeriesStatus(next.seriesStatus);
+    setWatchingOnly(next.watchingOnly);
+    setProviderSearch("");
+    setShowAllLanguages(false);
+  };
+
+  const currentState = (): FilterState => ({
+    mediaKinds,
+    showUnit,
+    seriesStatus,
+    watchingOnly,
+    genres: selectedGenres,
+    excludedGenres,
+    genreMode: genreFilterMode,
+    ratings: selectedRatings,
+    excludedRatings,
+    ratingMode: ratingFilterMode,
+    watchProviders: selectedWatchProviders,
+    themes: selectedThemes,
+    excludedThemes,
+    themeMode: themeFilterMode,
+    languages: selectedLanguages,
+    sortBy,
+    unplayedOnly,
+    yearRange,
+    runtimeRange,
+    minRating,
+  });
+
+  const filtersKey = stableFiltersKey(currentFilters);
+
+  const applyWatchProviders = (next: string[]) => {
+    setSelectedWatchProviders(next);
+    setSortBy((current) => sortForSelection(next, current));
+  };
 
   useEffect(() => {
-    if (open) {
-      setSelectedGenres(currentFilters?.genres || []);
-      setSelectedRatings(currentFilters?.officialRatings || []);
-      setSelectedWatchProviders(currentFilters?.watchProviders || availableWatchProviderIds);
-      setSelectedThemes(currentFilters?.themes || []);
-      if (currentFilters?.excludedGenres && currentFilters.excludedGenres.length > 0) {
-        setExcludedGenres(currentFilters.excludedGenres);
-        setSelectedGenres([]);
-        setGenreFilterMode("exclude");
-      } else {
-        setExcludedGenres([]);
-        setGenreFilterMode("include");
-      }
-      if (currentFilters?.excludedOfficialRatings && currentFilters.excludedOfficialRatings.length > 0) {
-        setExcludedRatings(currentFilters.excludedOfficialRatings);
-        setSelectedRatings([]);
-        setRatingFilterMode("exclude");
-      } else {
-        setExcludedRatings([]);
-        setRatingFilterMode("include");
-      }
-      if (currentFilters?.excludedThemes && currentFilters.excludedThemes.length > 0) {
-        setExcludedThemes(currentFilters.excludedThemes);
-        setSelectedThemes([]);
-        setThemeFilterMode("exclude");
-      } else {
-        setExcludedThemes([]);
-        setThemeFilterMode("include");
-      }
-      setSelectedLanguages(currentFilters?.tmdbLanguages ?? DEFAULT_LANGUAGES);
-      setMediaType(currentFilters?.mediaType || "movie");
-      setProviderFilter(currentFilters?.providerFilter || "both");
-      setSortBy(currentFilters?.sortBy || defaultSort);
-      setUnplayedOnly(currentFilters?.unplayedOnly ?? true);
-      setYearRange(currentFilters?.yearRange || [minYearLimit, maxYearLimit]);
-      setRuntimeRange(currentFilters?.runtimeRange || [0, 240]);
-      setMinRating(currentFilters?.minCommunityRating || 0);
-      setProviderSearch("");
+    if (!open) {
+      initialisedFor.current = null;
+      return;
     }
-  }, [open, currentFilters, availableWatchProviderIds, minYearLimit, maxYearLimit, defaultSort]);
-
-  const normalizeFilters = (f: Filters): Filters => {
-    const isYearDefault = !f.yearRange || (f.yearRange[0] === minYearLimit && f.yearRange[1] === maxYearLimit);
-    const isRuntimeDefault = !f.runtimeRange || (f.runtimeRange[0] === 0 && f.runtimeRange[1] === 240);
-    const isLanguageDefault = !f.tmdbLanguages ||
-      (f.tmdbLanguages.length === DEFAULT_LANGUAGES.length &&
-        f.tmdbLanguages.every((lang) => DEFAULT_LANGUAGES.includes(lang)));
-
-    // Logic: 
-    // - If all providers are selected OR none are selected, we treat it as "no filter" (undefined)
-    // - If a specific subset is selected, we send the explicit list
-    const isWatchProvidersDefault = !f.watchProviders ||
-      f.watchProviders.length === 0 ||
-      f.watchProviders.length === availableWatchProviderIds.length;
-
-    return {
-      mediaType: f.mediaType === "movie" ? undefined : f.mediaType,
-      genres: f.genres?.length ? f.genres : [],
-      excludedGenres: f.excludedGenres?.length ? f.excludedGenres : undefined,
-      officialRatings: f.officialRatings?.length ? f.officialRatings : undefined,
-      excludedOfficialRatings: f.excludedOfficialRatings?.length ? f.excludedOfficialRatings : undefined,
-      watchProviders: isWatchProvidersDefault ? undefined : f.watchProviders,
-      themes: f.themes?.length ? f.themes : undefined,
-      excludedThemes: f.excludedThemes?.length ? f.excludedThemes : undefined,
-      tmdbLanguages: isLanguageDefault ? undefined : f.tmdbLanguages,
-      sortBy: (f.sortBy === defaultSort || !f.sortBy) ? undefined : f.sortBy,
-      unplayedOnly: f.unplayedOnly ?? true,
-      providerFilter: f.providerFilter === "both" ? undefined : f.providerFilter,
-      yearRange: isYearDefault ? undefined : f.yearRange,
-      runtimeRange: isRuntimeDefault ? undefined : f.runtimeRange,
-      minCommunityRating: (f.minCommunityRating && f.minCommunityRating > 0) ? f.minCommunityRating : undefined
-    };
-  };
-
-  const getCurrentFiltersObject = (): Filters => {
-    const filters: Filters = {
-      genres: genreFilterMode === "include" ? selectedGenres : [],
-      excludedGenres: genreFilterMode === "exclude" ? excludedGenres : [],
-      officialRatings: ratingFilterMode === "include" ? selectedRatings : [],
-      excludedOfficialRatings: ratingFilterMode === "exclude" ? excludedRatings : [],
-      watchProviders: selectedWatchProviders,
-      themes: themeFilterMode === "include" ? selectedThemes : [],
-      excludedThemes: themeFilterMode === "exclude" ? excludedThemes : [],
-      tmdbLanguages: selectedLanguages,
-      mediaType,
-      providerFilter,
-      sortBy,
-      unplayedOnly,
-      yearRange,
-      runtimeRange,
-      minCommunityRating: minRating
-    };
-    return normalizeFilters(filters);
-  };
+    // The default service selection comes from the provider list, so the drawer
+    // waits for it instead of initialising twice and wiping an early edit.
+    if (isLoading) return;
+    const key = `${filtersKey}|${filterContext.settingsWatchProviders.join(",")}|${filterContext.availableWatchProviderIds.join(",")}|${filterContext.minYear}-${filterContext.maxYear}`;
+    if (initialisedFor.current === key) return;
+    initialisedFor.current = key;
+    appliedState(resolveFilterState(currentFilters, filterContext));
+    // appliedState only touches setters; the state it writes is not a dependency.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, isLoading, filtersKey, filterContext]);
 
   const handleOpenChange = (newOpen: boolean) => {
     if (!newOpen) {
-      const newFilters = getCurrentFiltersObject();
-      const currentFiltersNorm = normalizeFilters(currentFilters);
-
-      if (JSON.stringify(newFilters) !== JSON.stringify(currentFiltersNorm)) {
-        onSave(newFilters);
+      // Nothing is compared unless the drawer was actually initialised: a sheet
+      // closed before its data arrived would otherwise save its placeholders.
+      if (initialisedFor.current) {
+        const next = currentState();
+        if (!isFilterNoOp(currentFilters, next, filterContext)) {
+          onSave(filtersFromState(next, filterContext));
+        }
       }
+      initialisedFor.current = null;
     }
     onOpenChange(newOpen);
   };
@@ -221,26 +282,14 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
     return `${h}:${m.toString().padStart(2, '0')}`;
   };
 
+  /**
+   * Reset means "no filters", not "films": the unconfigured deck on a provider
+   * with shows is every kind, so resetting must not narrow it to movies. It also
+   * starts from the same resolver the drawer opens with, which is why a reset on
+   * an already-unfiltered deck now saves nothing and does not rebuild the deck.
+   */
   const resetAll = () => {
-    setSelectedGenres([]);
-    setExcludedGenres([]);
-    setGenreFilterMode("include");
-    setSelectedRatings([]);
-    setExcludedRatings([]);
-    setRatingFilterMode("include");
-    setSelectedWatchProviders(availableWatchProviderIds);
-    setSelectedThemes([]);
-    setExcludedThemes([]);
-    setThemeFilterMode("include");
-    setSelectedLanguages(DEFAULT_LANGUAGES);
-    setShowAllLanguages(false);
-    setMediaType("movie");
-    setSortBy(defaultSort);
-    setUnplayedOnly(true);
-    setYearRange([minYearLimit, maxYearLimit]);
-    setRuntimeRange([0, 240]);
-    setMinRating(0);
-    setProviderSearch("");
+    appliedState(resolveFilterState(null, filterContext));
   };
 
   const filteredSortOptions = sortOptions;
@@ -367,7 +416,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
             className="h-8 gap-2 text-muted-foreground hover:text-foreground text-xs absolute right-4 top-4"
             onClick={resetAll}
           >
-            <RotateCcw className="size-3" />
+            <ArrowCounterClockwise className="size-3" />
             Reset
           </Button>
         </DrawerHeader>
@@ -385,72 +434,196 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
               </div>
             ) : (
               <>
-                {/* Media Type Section */}
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">Media Type</Label>
-                    <ToggleGroup
-                      type="single"
-                      variant="outline"
-                      size={"sm"}
-                      value={mediaType}
-                      onValueChange={(val) => { if (val) setMediaType(val as any); }}
-                      className="flex mr-auto"
-                    >
-                      <ToggleGroupItem value="movie" aria-label="Movies">Movies</ToggleGroupItem>
-                      <ToggleGroupItem value="tv" aria-label="TV Shows">TV Shows</ToggleGroupItem>
-                      <ToggleGroupItem value="both" aria-label="Both">Both</ToggleGroupItem>
-                    </ToggleGroup>
-                  </div>
-                </div>
-
-                {/* Source Filter Section */}
-                {(session?.provider === ProviderType.JELLYFIN || session?.provider === ProviderType.EMBY) && (
-                  <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">Source</Label>
-                      <ToggleGroup
-                        type="single"
-                        variant="outline"
-                        size={"sm"}
-                        value={providerFilter}
-                        onValueChange={(val) => { if (val) setProviderFilter(val as any); }}
-                        className="flex mr-auto"
+                {/* Media Section: what goes in the deck, and what a show card is.
+                    Two levels on purpose — the second row only exists when Shows is
+                    selected, and it is visually subordinate because it narrows the
+                    choice above rather than competing with it. */}
+                <div className="space-y-3">
+                  <div className="space-y-2">
+                    <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+                      Media
+                    </Label>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge
+                        variant={mediaKinds.includes("movie") ? "default" : "outline"}
+                        className="cursor-pointer text-sm py-1.5 px-4 rounded-none transition-colors"
+                        onClick={() => {
+                          const next = mediaKinds.includes("movie")
+                            ? mediaKinds.filter((k) => k !== "movie")
+                            : [...mediaKinds, "movie" as const];
+                          // Never leave the deck with nothing to show: the last
+                          // selected kind stays on.
+                          if (next.length > 0) setMediaKinds(next);
+                        }}
                       >
-                        <ToggleGroupItem value="library" aria-label="Library Only">Library Only</ToggleGroupItem>
-                        <ToggleGroupItem value="tmdb" aria-label="TMDB Discover">TMDB Discover</ToggleGroupItem>
-                        <ToggleGroupItem value="both" aria-label="Both">Both</ToggleGroupItem>
-                      </ToggleGroup>
+                        Movies
+                      </Badge>
+                      <Badge
+                        variant={mediaKinds.includes("series") ? "default" : "outline"}
+                        className={`text-sm py-1.5 px-4 rounded-none transition-colors ${capabilities.hasSeries ? "cursor-pointer" : "cursor-not-allowed opacity-40"}`}
+                        aria-disabled={!capabilities.hasSeries}
+                        onClick={() => {
+                          if (!capabilities.hasSeries) return;
+                          const next = mediaKinds.includes("series")
+                            ? mediaKinds.filter((k) => k !== "series")
+                            : [...mediaKinds, "series" as const];
+                          if (next.length > 0) setMediaKinds(next);
+                        }}
+                      >
+                        Shows
+                      </Badge>
                     </div>
                   </div>
-                )}
 
-                {/* Sort Section */}
+                  {mediaKinds.includes("series") && (
+                    <div className="ml-1 space-y-3 border-l border-border pl-3">
+                      <div className="space-y-1.5">
+                        <span className="text-xs uppercase tracking-wider text-muted-foreground">Cards</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {([
+                            { unit: "series" as const, label: "Whole shows", enabled: true },
+                            {
+                              unit: "episode" as const,
+                              label: "Single episodes",
+                              // Movies and episodes in one deck is a puzzle, not a feature.
+                              enabled: !mediaKinds.includes("movie"),
+                            },
+                          ]).map(({ unit, label, enabled }) => {
+                            const chip = (
+                              <Badge
+                                variant={showUnit === unit ? "default" : "outline"}
+                                className={`text-xs py-1 px-3 rounded-none transition-colors ${enabled ? "cursor-pointer" : "cursor-not-allowed opacity-40"}`}
+                                aria-disabled={!enabled}
+                                onClick={() => enabled && setShowUnit(unit)}
+                              >
+                                {label}
+                              </Badge>
+                            );
+                            // The reason lives in a tooltip (a popover on touch) so a
+                            // disabled chip does not add a paragraph to the drawer.
+                            if (enabled) return <span key={unit} className="contents">{chip}</span>;
+                            return (
+                              <HybridTooltip key={unit}>
+                                <HybridTooltipTrigger asChild>{chip}</HybridTooltipTrigger>
+                                <HybridTooltipContent side="top" className="max-w-56 text-xs">
+                                  Episodes need Shows on its own — a deck of films and single
+                                  episodes is two different questions.
+                                </HybridTooltipContent>
+                              </HybridTooltip>
+                            );
+                          })}
+                      </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <span className="text-xs uppercase tracking-wider text-muted-foreground">Narrow to</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {([
+                            { key: "continuing" as const, label: "Continuing" },
+                            { key: "ended" as const, label: "Ended" },
+                          ]).map(({ key, label }) => (
+                            <Badge
+                              key={key}
+                              variant={seriesStatus.includes(key) ? "default" : "outline"}
+                              className="cursor-pointer text-xs py-1 px-3 rounded-none transition-colors"
+                              onClick={() =>
+                                setSeriesStatus((prev) =>
+                                  prev.includes(key) ? prev.filter((s) => s !== key) : [...prev, key]
+                                )
+                              }
+                            >
+                              {label}
+                            </Badge>
+                          ))}
+                          {(() => {
+                            const canNarrow = capabilities.hasProgress && capabilities.hasNextUp;
+                            const chip = (
+                              <Badge
+                                variant={watchingOnly ? "default" : "outline"}
+                                className={`text-xs py-1 px-3 rounded-none transition-colors ${canNarrow ? "cursor-pointer" : "cursor-not-allowed opacity-40"}`}
+                                aria-disabled={!canNarrow}
+                                onClick={() => canNarrow && setWatchingOnly((prev) => !prev)}
+                              >
+                                Only what I&apos;m watching
+                              </Badge>
+                            );
+                            if (canNarrow) return chip;
+                            return (
+                              <HybridTooltip>
+                                <HybridTooltipTrigger asChild>{chip}</HybridTooltipTrigger>
+                                <HybridTooltipContent side="top" className="max-w-56 text-xs">
+                                  This provider keeps no watch progress, so there is nothing to
+                                  narrow by.
+                                </HybridTooltipContent>
+                              </HybridTooltip>
+                            );
+                          })()}
+                      </div>
+                    </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Sort Section. A hybrid deck merges the library with streaming
+                    catalogues on one seeded shuffle, so it cannot offer a pick:
+                    the row states the order and why, instead of showing a choice
+                    of one that looks like a filter you forgot to clear. */}
                 <div className="space-y-4 -mb-4">
-                  <div className="flex flex-wrap gap-2">
-                    {filteredSortOptions.map((option) => (
-                      <Badge
-                        key={option}
-                        variant={sortBy === option ? "default" : "outline"}
-                        className="cursor-pointer text-sm py-1.5 px-4 rounded-full transition-colors"
-                        onClick={() => setSortBy(option)}
-                      >
-                        {option}
-                      </Badge>
-                    ))}
-                  </div>
+                  {hybridMerge ? (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <Badge variant="default" className="text-sm py-1.5 px-4 rounded-none">
+                          {HYBRID_SORT}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground font-medium">
+                        Your library and the services you picked are merged into one deck, so
+                        the order is always a shuffle. Deselect every service to sort the
+                        library on its own.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {filteredSortOptions.map((option) => (
+                        <Badge
+                          key={option}
+                          variant={sortBy === option ? "default" : "outline"}
+                          className="cursor-pointer text-sm py-1.5 px-4 rounded-none transition-colors"
+                          onClick={() => setSortBy(option)}
+                        >
+                          {option}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Watched Section */}
                 {capabilities.hasAuth && (
-                  <div className="flex items-center justify-between p-4 rounded-2xl bg-muted/30 border border-border/50">
+                  // The row is the control: a 32x18 switch is a hard target on a phone, and the
+                  // card was inert outside it. The switch stays as the visual, inert to pointers.
+                  <div
+                    role="switch"
+                    aria-checked={unplayedOnly}
+                    tabIndex={0}
+                    onClick={() => setUnplayedOnly(!unplayedOnly)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setUnplayedOnly(!unplayedOnly);
+                      }
+                    }}
+                    className="flex cursor-pointer items-center justify-between gap-3 p-4 bg-muted/30 border border-border/50 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  >
                     <div className="space-y-0.5">
                       <Label className="text-sm font-semibold tracking-tight">Hide Watched</Label>
-                      <p className="text-xs text-muted-foreground font-medium">Only show items you haven't seen yet</p>
+                      <p className="text-xs text-muted-foreground font-medium">Only show items you haven&apos;t seen yet</p>
                     </div>
                     <Switch
                       checked={unplayedOnly}
-                      onCheckedChange={setUnplayedOnly}
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      className="pointer-events-none"
                     />
                   </div>
                 )}
@@ -485,7 +658,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                 <div className="space-y-6">
                   <div className="flex justify-between items-center">
                     <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">Release Year</Label>
-                    <Badge variant="secondary" className="font-mono">
+                    <Badge variant="secondary" className="tabular-nums">
                       {yearRange[0]} — {yearRange[1]}
                     </Badge>
                   </div>
@@ -504,15 +677,15 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                 <div className="space-y-6">
                   <div className="flex justify-between items-center">
                     <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">Runtime</Label>
-                    <Badge variant="secondary" className="font-mono">
-                      {formatRuntime(runtimeRange[0])} — {runtimeRange[1] === 240 ? "4:00+" : formatRuntime(runtimeRange[1])}
+                    <Badge variant="secondary" className="tabular-nums">
+                      {formatRuntime(runtimeRange[0])} — {runtimeRange[1] === RUNTIME_MAX ? "4:00+" : formatRuntime(runtimeRange[1])}
                     </Badge>
                   </div>
                   <div className="px-2">
                     <Slider
                       value={runtimeRange}
                       min={0}
-                      max={240}
+                      max={RUNTIME_MAX}
                       step={5}
                       onValueChange={(val) => setRuntimeRange(val as [number, number])}
                     />
@@ -575,7 +748,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                           key={genre.Id}
                           variant={isSelected ? "default" : "outline"}
                           className={cn(
-                            "cursor-pointer text-sm py-1.5 px-4 rounded-full",
+                            "cursor-pointer text-sm py-1.5 px-4 rounded-none",
                             genreFilterMode === "exclude" && isSelected && "bg-muted text-muted-foreground border-muted"
                           )}
                           onClick={() => toggleGenre(genre.Name)}
@@ -644,7 +817,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                             key={theme}
                             variant={isSelected ? "default" : "outline"}
                             className={cn(
-                              "cursor-pointer text-sm py-1.5 px-4 rounded-full",
+                              "cursor-pointer text-sm py-1.5 px-4 rounded-none",
                               themeFilterMode === "exclude" && isSelected && "bg-muted text-muted-foreground border-muted"
                             )}
                             onClick={() => toggleTheme(theme)}
@@ -725,7 +898,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                             key={rating.Value}
                             variant={isSelected ? "default" : "outline"}
                             className={cn(
-                              "cursor-pointer text-sm py-1.5 px-4 rounded-full",
+                              "cursor-pointer text-sm py-1.5 px-4 rounded-none",
                               ratingFilterMode === "exclude" && isSelected && "bg-muted text-muted-foreground border-muted"
                             )}
                             onClick={() => toggleRating(rating.Value)}
@@ -756,7 +929,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                           key={lang.code}
                           variant={selectedLanguages.includes(lang.code) ? "secondary" : "outline"}
                           className={cn(
-                            "cursor-pointer text-sm py-1.5 px-4 rounded-full",
+                            "cursor-pointer text-sm py-1.5 px-4 rounded-none",
                             selectedLanguages.includes(lang.code) && "bg-primary/20 text-primary border-primary/30"
                           )}
                           onClick={() => setSelectedLanguages([lang.code])}
@@ -772,7 +945,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                             key={lang.code}
                             variant={selectedLanguages.includes(lang.code) ? "secondary" : "outline"}
                             className={cn(
-                              "cursor-pointer text-sm py-1.5 px-4 rounded-full",
+                              "cursor-pointer text-sm py-1.5 px-4 rounded-none",
                               selectedLanguages.includes(lang.code) && "bg-primary/20 text-primary border-primary/30"
                             )}
                             onClick={() => setSelectedLanguages([lang.code])}
@@ -794,7 +967,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                 )}
 
                 {/* Watch Providers Section */}
-                {(capabilities.hasStreamingSettings || session?.provider === ProviderType.JELLYFIN || session?.provider === ProviderType.EMBY) && availableWatchProviders.length > 0 && (
+                {capabilities.hasStreamingSettings && availableWatchProviders.length > 0 && (
                   <div className="space-y-4">
                     <div className="flex justify-between items-center">
                       <div className="flex items-center gap-2">
@@ -810,13 +983,13 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                         )}
                       </div>
                         <div className="flex gap-3">
-                          <button onClick={() => setSelectedWatchProviders(availableWatchProviderIds)} className="text-xs font-semibold cursor-pointer text-primary hover:underline">Select all</button>
-                          <button onClick={() => setSelectedWatchProviders([])} className="text-xs font-semibold cursor-pointer text-muted-foreground hover:underline">Clear</button>
+                          <button onClick={() => applyWatchProviders(availableWatchProviderIds)} className="text-xs font-semibold cursor-pointer text-primary hover:underline">Select all</button>
+                          <button onClick={() => applyWatchProviders([])} className="text-xs font-semibold cursor-pointer text-muted-foreground hover:underline">Clear</button>
                         </div>
                       </div>
                       <InputGroup className="bg-muted/30 border-input">
                         <InputGroupAddon align="inline-start">
-                          <Search className="size-4" />
+                          <MagnifyingGlass className="size-4" />
                         </InputGroupAddon>
                         <InputGroupInput
                           placeholder="Search services..."
@@ -863,7 +1036,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
 
                             return (
                               <button
-                                onClick={() => setSelectedWatchProviders(prev => prev.includes(provider.Id) ? prev.filter(id => id !== provider.Id) : [...prev, provider.Id])}
+                                onClick={() => applyWatchProviders(selectedWatchProviders.includes(provider.Id) ? selectedWatchProviders.filter(id => id !== provider.Id) : [...selectedWatchProviders, provider.Id])}
                                 className={cn(
                                   "relative flex items-center gap-3 p-3 rounded-xl border transition-all text-left cursor-pointer w-full",
                                   isSelected

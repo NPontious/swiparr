@@ -7,13 +7,15 @@ import {
     SheetTitle,
     SheetTrigger,
 } from "@/components/ui/sheet";
-import { Menu } from "lucide-react";
+import {
+  List,
+} from "@phosphor-icons/react/dist/ssr";
 import { useRouter } from "next/navigation";
 import { apiClient } from "@/lib/api-client";
 import { getErrorMessage } from "@/lib/utils";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { Button } from "../ui/button";
-import { useState, Suspense, lazy } from "react";
+import { useState } from "react";
 import { UserGuide } from "./UserGuide";
 import {
     AlertDialog,
@@ -89,7 +91,7 @@ export function SettingsSidebar() {
             <Sheet open={open} onOpenChange={setOpen}>
                 <SheetTrigger asChild>
                     <Button className="absolute right-6 size-10 hover:bg-muted/30!" variant="ghost" size="icon">
-                        <Menu className="size-5.5" />
+                        <List className="size-5.5" />
                     </Button>
                 </SheetTrigger>
                 <SheetContent className="flex flex-col overflow-hidden">
@@ -100,7 +102,9 @@ export function SettingsSidebar() {
                     </SheetHeader>
 
                     <ScrollArea className="flex-1 px-6 h-[calc(100svh-80px)]">
-                        <div className="space-y-8 py-8 pb-12">
+                        {/* `pe-1` reserves the focus ring's gutter: the viewport clips at its own
+                            right edge, and a control sitting flush there loses the ring's right side. */}
+                        <div className="space-y-8 py-8 pb-12 pe-1">
                             <AccountSettings />
                             <GeneralSettings />
                             {capabilities.hasStreamingSettings && <StreamingSettings />}

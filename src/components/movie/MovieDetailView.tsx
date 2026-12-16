@@ -1,63 +1,77 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Play, Clock, Star, HeartOff, Bookmark, ShieldCheck, ExternalLink, Percent } from "lucide-react";
+import {
+  Play,
+  Star,
+  Heart,
+  Bookmark,
+  ArrowSquareOut,
+} from "@phosphor-icons/react/dist/ssr";
 import { UserAvatarList } from "../session/UserAvatarList";
-import { useQuery } from "@tanstack/react-query";
-import { MediaItem, WatchProvider } from "@/types";
+import { useQueryClient } from "@tanstack/react-query";
+import { WatchProvider } from "@/types";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
-import { motion, useMotionValue, useTransform } from "framer-motion";
 import { OptimizedImage } from "@/components/ui/optimized-image";
+import { MediaHero } from "./MediaHero";
 import { Drawer, DrawerContent, DrawerTitle } from "../ui/drawer";
 import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useSession } from "@/hooks/api";
-import { ticksToTime, cn } from "@/lib/utils";
-import { apiClient } from "@/lib/api-client";
+import { cn } from "@/lib/utils";
+import { useMovieDetails } from "@/hooks/api/use-movie-detail";
 import { useMovieActions } from "@/hooks/use-movie-actions";
 import { QUERY_KEYS } from "@/hooks/api/query-keys";
 import { TMDB_MOVIE_BASE_URL } from "@/lib/constants";
 import { getLanguageLabel } from "@/lib/language";
-import { getProviderDetailsUrl } from "@/lib/provider-links";
-import { ProviderType, PROVIDER_CAPABILITIES } from "@/lib/providers/types";
+import { detailsServerUrl, getProviderDetailsUrl } from "@/lib/provider-links";
+import { ProviderType } from "@/lib/providers/types";
+import { isTmdbSourcedId, resolveItemSource } from "@/lib/providers/item-source";
+import { SeriesDetailSection } from "@/components/shows/SeriesDetailSection";
+import { FoldableList } from "@/components/ui/foldable-list";
+
+/** Past this many services the "Available on" row is a wall, so it opens folded. */
+const AVAILABLE_ON_FOLD_THRESHOLD = 10;
+/** Two chip rows plus a sliver of the third, which the canon scroll-fade covers. */
+const AVAILABLE_ON_FOLDED_HEIGHT = "5.5rem";
+/** The sheet's open duration (see ui/sheet.tsx). Content swaps only after it. */
+const OPEN_ANIMATION_MS = 280;
 
 interface Props {
   movieId: string | null;
   onClose: () => void;
   showLikedBy?: boolean;
   sessionCode?: string | null;
-  provider?: string;
 }
 
-export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionCode, provider }: Props) {
-  // 1. Create a manual motion value for scroll position
-  const scrollY = useMotionValue(0);
+export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionCode }: Props) {
+  // The hero reads its parallax from this element; no React scroll handler in the way.
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  // 2. Define transforms based on that value (0 to 300px of scroll)
-  const imgY = useTransform(scrollY, [0, 300], [0, 300]);
-  const imgOpacity = useTransform(scrollY, [0, 300], [0.75, 0.2]);
-  const imgScale = useTransform(scrollY, [0, 300], [1, 1.15]);
+  const { data: movie, isLoading } = useMovieDetails(movieId, sessionCode);
 
-  // Handle scroll event manually to update the motion value
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    scrollY.set(e.currentTarget.scrollTop);
-  };
+  /**
+   * The open animation and the item request start together. If the detail lands
+   * mid-slide, the sheet repaints a full-height subtree in one frame and drops nine
+   * frames of the animation (144 ms measured at 6x CPU). The provider keys this
+   * component on the movie id, so it mounts once per opened title: the cache lookup
+   * and the "still sliding" state are initial values, not effect-driven updates.
+   */
+  const queryClient = useQueryClient();
+  const [openedWithData] = useState(
+    () => !!movieId && !!queryClient.getQueryData(QUERY_KEYS.movie(movieId, sessionCode, true))
+  );
+  const [settled, setSettled] = useState(!movieId);
 
-  const { data: movie, isLoading } = useQuery({
-    queryKey: QUERY_KEYS.movie(movieId, sessionCode, true),
-    queryFn: async () => {
-      if (!movieId) return null;
-      const codeParam = sessionCode === null ? "" : (sessionCode ?? "");
-      let url = `/api/media/item/${movieId}?sessionCode=${codeParam}&includeUserState=1`;
-      if (provider) url += `&provider=${provider}`;
-      const res = await apiClient.get<MediaItem>(url);
-      return res.data;
-    },
-    enabled: !!movieId,
-  });
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(true), OPEN_ANIMATION_MS);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // A warm sheet shows its content immediately; a cold one waits for the slide to end.
+  const holdContent = !!movie && !openedWithData && !settled;
 
   const {
     isInList,
@@ -78,7 +92,9 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
   const { data: sessionStatus } = useSession({ enabled: !!movieId });
   const capabilities = sessionStatus?.capabilities || runtimeCapabilities;
   const activeProvider = sessionStatus?.provider || runtimeProvider;
-  const serverPublicUrl = runtimeServerUrl;
+  // The member's own server wins over the instance URL (#99): with two servers configured,
+  // the runtime URL is the one in compose, not the one this session is signed into.
+  const serverPublicUrl = detailsServerUrl(sessionStatus?.serverUrl, runtimeServerUrl);
   const detailsUrl = getProviderDetailsUrl({
     provider: activeProvider,
     serverPublicUrl,
@@ -86,9 +102,9 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
     itemId: movie?.Id || "",
   });
   const languageLabel = getLanguageLabel(movie?.Language);
-  
-  const itemProvider = movie?.resolvedProvider || movie?.sourceProvider || activeProvider;
-  const itemCapabilities = PROVIDER_CAPABILITIES[itemProvider as ProviderType] || capabilities;
+  // Hybrid decks contain tmdb:-prefixed streaming-only items: no play link, no watchlist
+  const isStreamingOnly = !!movie && isTmdbSourcedId(movie.Id);
+  const tmdbLinkId = movie ? resolveItemSource(movie.Id).externalId : "";
 
   const ratingSource = movie?.CommunityRatingSource?.toLowerCase();
   const isRottenTomatoes = ratingSource?.includes("rottentomatoes") || ratingSource?.includes("tomato");
@@ -99,15 +115,15 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
   return (
     <Drawer open={!!movieId} onOpenChange={(open: boolean) => !open && onClose()}>
       <DrawerContent>
-        <DrawerTitle className="sr-only">Movie Details</DrawerTitle>
+        <DrawerTitle className="sr-only">{movie?.Kind === "series" ? "Series details" : "Movie details"}</DrawerTitle>
         <div
-          onScroll={handleScroll} // Update motion value here
+          ref={scrollRef}
           className={cn(
             "p-0 overflow-y-auto h-[90vh] sm:max-w-full outline-none mt-1 no-scrollbar relative",
-            "mask-[linear-gradient(to_bottom,transparent_0%,black_30px,black_calc(100%-80px),transparent_100%)]"
+            "scroll-fade"
           )}>
 
-          {isLoading ? (
+          {isLoading || holdContent ? (
             <div className="h-64 w-full relative">
               <div className="absolute -bottom-12 left-4 flex items-end gap-3">
                 <Skeleton className="w-28 h-40 rounded-lg shadow-2xl shadow-background border border-foreground/10 object-cover z-10 shrink-0" />
@@ -123,94 +139,12 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
             </div>
           ) : movie ? (
             <div className="relative">
-              {/* PARALLAX BACKGROUND */}
-              <div className="relative w-full h-80 overflow-hidden bg-background">
-                <motion.div
-                  style={{
-                    y: imgY,
-                    opacity: imgOpacity,
-                    scale: imgScale
-                  }}
-                  className="absolute inset-x-0 w-full h-full"
-                >
-                  <OptimizedImage
-                    src={movie.BackdropImageTags && movie.BackdropImageTags.length > 0 && movie.BackdropImageTags[0]
-                      ? `/api/media/image/${movie.Id}?imageType=Backdrop&tag=${movie.BackdropImageTags[0]}${provider ? `&provider=${provider}` : ''}`
-                      : `/api/media/image/${movie.Id}?imageType=Backdrop${provider ? `&provider=${provider}` : ''}`
-                    }
-                    externalId={movie.Id}
-                    imageType="Backdrop"
-                    alt="Backdrop"
-                    width={400}
-                    height={225}
-                    className={cn(
-                      'w-full h-full object-cover',
-                      // fade out top and bottom
-                      'mask-[linear-gradient(to_bottom,transparent,black_12%,black_50%,transparent)]',
-                      'mask-no-repeat'
-                    )}
-                  />
-                </motion.div>
-
-                {/* Header Content */}
-                <div className="absolute bottom-4 left-4 right-4 flex items-end gap-3">
-                  <OptimizedImage
-                    src={movie.ImageTags?.Primary 
-                      ? `/api/media/image/${movie.Id}?tag=${movie.ImageTags?.Primary}${provider ? `&provider=${provider}` : ''}`
-                      : `/api/media/image/${movie.Id}?imageType=Primary${provider ? `&provider=${provider}` : ''}`
-                    }
-                    externalId={movie.Id}
-                    imageType="Primary"
-                    width={75}
-                    height={125}
-                    className="w-28 h-40 rounded-lg shadow-2xl shadow-background border border-foreground/10 object-cover z-10 shrink-0"
-                    alt="Poster"
-                  />
-                  <div className="flex-1 mb-1 z-10 overflow-hidden">
-                    {movie.Genres && movie.Genres.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 mb-2">
-                        {movie.Genres.slice(0, 3).map(genre => (
-                          <span key={genre} className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-primary/20 text-primary border border-primary/20 backdrop-blur-md">
-                            {genre}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <h2 className="text-3xl font-bold leading-tight drop-shadow-lg text-foreground mb-1 line-clamp-2">
-                      {movie.Name}
-                    </h2>
-                    {!!movie.OriginalTitle && movie.OriginalTitle !== movie.Name && (
-                      <div className="text-sm text-foreground/60 mb-2 truncate italic">
-                        {movie.OriginalTitle}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap gap-3 text-xs items-center">
-                      {!!movie.ProductionYear && (
-                        <span className="font-semibold text-foreground/90 text-xs/0">
-                          {movie.ProductionYear}
-                        </span>
-                      )}
-                      {!!movie.OfficialRating && (
-                        <Badge variant="outline" className="text-[10px]/0 py-0 h-4 border-foreground/30 text-foreground/80">
-                          <ShieldCheck className="w-3 h-3"/>
-                          {movie.OfficialRating}
-                        </Badge>
-                      )}
-                      {!!movie.CommunityRating && ratingDisplay !== null && (
-                        <span className="flex items-center gap-1 font-bold text-xs/0">
-                          {isRottenTomatoes ? <Percent className="w-3 h-3" /> : <Star className="w-3 h-3 fill-current" />}
-                          {ratingDisplay}{isRottenTomatoes ? "%" : ""}
-                        </span>
-                      )}
-                      {!!movie.RunTimeTicks && (
-                        <span className="flex items-center gap-1 text-foreground/70 text-xs/0">
-                          <Clock className="w-3 h-3" /> {ticksToTime(movie.RunTimeTicks)}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <MediaHero
+                movie={movie}
+                scrollRef={scrollRef}
+                ratingDisplay={ratingDisplay}
+                isRottenTomatoes={isRottenTomatoes}
+              />
 
               {/* MAIN CONTENT */}
               <div className="relative z-20 p-6 bg-background">
@@ -220,26 +154,28 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                   </div>
                 )}
 
+                {movie.Kind === "series" && <SeriesDetailSection series={movie} />}
+
                 <div className="flex gap-2 mb-8 flex-wrap">
-                  {capabilities.requiresServerUrl && !isGuest ? (
+                  {capabilities.requiresServerUrl && !isGuest && !isStreamingOnly ? (
                     <Link href={detailsUrl} className="w-32" target="_blank">
                       <Button className="w-32" size="lg">
-                        <Play className="w-4 h-4 mr-2 fill-current" /> Play
+                        <Play weight="fill" className="w-4 h-4 mr-2" /> Play
                       </Button>
                     </Link>
                   ) : (
-                    <Link 
-                      href={`${TMDB_MOVIE_BASE_URL}/${movie.Id}`} 
-                      target="_blank" 
-                      rel="noopener noreferrer" 
+                    <Link
+                      href={`${TMDB_MOVIE_BASE_URL}/${tmdbLinkId}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       className="w-32"
                     >
                       <Button className="w-32" size="lg">
-                        <ExternalLink className="w-4 h-4 mr-2" /> See more
+                        <ArrowSquareOut className="w-4 h-4 mr-2" /> See more
                       </Button>
                     </Link>
                   )}
-                  {!isGuest && itemCapabilities.hasAuth && itemCapabilities.hasWatchlist && (
+                  {!isGuest && capabilities.hasAuth && capabilities.hasWatchlist && !isStreamingOnly && (
                     <Button
                       className="w-32"
                       size="lg"
@@ -248,8 +184,8 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                       disabled={isTogglingWatchlist}
                     >
                       {useWatchlist ?
-                        <Bookmark className={cn("w-4 h-4 mr-2", isInList && "fill-foreground")} />
-                        : <Star className={cn("w-4 h-4 mr-2", isInList && "fill-foreground")} />
+                        <Bookmark weight={isInList ? "fill" : "regular"} className="w-4 h-4 mr-2" />
+                        : <Star weight={isInList ? "fill" : "regular"} className="w-4 h-4 mr-2" />
                       }
                       {useWatchlist ? "Watchlist" : "Favorite"}
                     </Button>
@@ -257,14 +193,16 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                   {isLikedByMe && <Button
                     variant="outline"
                     size="lg"
-                    className="shrink-0 aspect-square p-0 text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                    aria-label="Unlike"
+                    title="Unlike"
+                    className="shrink-0 aspect-square p-0"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleUnlike();
                     }}
                     disabled={isUnliking}
                   >
-                    <HeartOff className="w-5 h-5" />
+                    <Heart weight="fill" className="w-5 h-5 text-foreground" />
                   </Button>}
                 </div>
 
@@ -282,23 +220,32 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                     <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-widest mb-3 flex items-center gap-2">
                       Available On
                     </h3>
-                    <div className="flex flex-wrap gap-2">
-                      {movie.WatchProviders.map((provider: WatchProvider) => (
-                        <div key={provider.Id} className="flex items-center gap-2 bg-background/50 border rounded-lg px-2.5 py-1.5 shadow-sm">
-                          <div className="relative size-5 overflow-hidden rounded">
-                            <OptimizedImage
-                              src={`https://image.tmdb.org/t/p/w92${provider.LogoPath}`}
-                              alt={provider.Name}
-                              className="object-cover"
-                              unoptimized
-                              width={20}
-                              height={20}
-                            />
+                    {/* A film can be on twenty services; the section folds like the season list
+                        instead of pushing the synopsis off the bottom of the sheet. */}
+                    <FoldableList
+                      count={movie.WatchProviders.length}
+                      threshold={AVAILABLE_ON_FOLD_THRESHOLD}
+                      foldedHeight={AVAILABLE_ON_FOLDED_HEIGHT}
+                      noun="service"
+                    >
+                      <div className="flex flex-wrap gap-2">
+                        {movie.WatchProviders.map((provider: WatchProvider) => (
+                          <div key={provider.Id} className="flex shrink-0 items-center gap-2 bg-background/50 border rounded-lg px-2.5 py-1.5">
+                            <div className="relative size-5 overflow-hidden rounded shrink-0">
+                              <OptimizedImage
+                                src={`https://image.tmdb.org/t/p/w92${provider.LogoPath}`}
+                                alt={provider.Name}
+                                className="object-cover"
+                                unoptimized
+                                width={20}
+                                height={20}
+                              />
+                            </div>
+                            <span className="text-[11px] font-medium leading-none whitespace-nowrap">{provider.Name}</span>
                           </div>
-                          <span className="text-[11px] font-medium leading-none">{provider.Name}</span>
-                        </div>
-                      ))}
-                    </div>
+                        ))}
+                      </div>
+                    </FoldableList>
                   </div>
                 )}
 
@@ -332,7 +279,7 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                 {/* SYNOPSIS */}
                 <div className="mb-8">
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-widest mb-3">Synopsis</h3>
-                  <p className="text-foreground/90 text-base leading-relaxed">
+                  <p className="whitespace-pre-line text-foreground/90 text-base leading-relaxed">
                     {movie.Overview || "No overview available."}
                   </p>
                 </div>

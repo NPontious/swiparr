@@ -58,8 +58,12 @@ export const sessionSettingsSchema = z.object({
     excludedThemes: z.array(z.string()).optional(),
     tmdbLanguages: z.array(z.string()).optional(),
     unplayedOnly: z.boolean().optional(),
-    mediaType: z.enum(["movie", "tv", "both"]).optional(),
-    providerFilter: z.enum(["library", "tmdb", "both"]).optional(),
+    // 2.0 deck modes. `kinds` is derived from `deckMode` server-side; clients may
+    // send it but it is never trusted over the mode.
+    deckMode: z.enum(["movies", "shows", "continue", "episodes", "mixed"]).optional(),
+    kinds: z.array(z.enum(["movie", "series", "season", "episode"])).optional(),
+    status: z.array(z.enum(["continuing", "ended"])).optional(),
+    started: z.enum(["any", "notStarted", "inProgress"]).optional(),
   }).optional().or(z.any()),
   settings: z.object({
     maxMatches: z.number().int().min(0).optional(),
@@ -93,7 +97,9 @@ export const quickConnectSchema = z.object({
   secret: z.string().min(1),
 });
 
+// Empty watchProviders is valid: in hybrid mode it means "library only",
+// in TMDB mode it means "no streaming-service filter".
 export const userSettingsSchema = z.object({
-  watchProviders: z.array(z.string()).min(1, "At least one streaming service must be selected"),
+  watchProviders: z.array(z.string()),
   watchRegion: z.string().min(2).max(2),
 });

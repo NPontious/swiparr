@@ -7,10 +7,16 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { CardDescription } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { AlertTriangleIcon } from "lucide-react"
+import {
+  Warning,
+} from "@phosphor-icons/react/dist/ssr";
 import { ProviderType } from "@/lib/providers/types";
 import { ProfilePicturePicker } from "../profile/ProfilePicturePicker";
-import { ExternalLink, Copy, Check } from "lucide-react";
+import {
+  ArrowSquareOut,
+  Copy,
+  Check,
+} from "@phosphor-icons/react/dist/ssr";
 import { cn } from "@/lib/utils";
 
 interface AuthCodeViewProps {
@@ -61,7 +67,7 @@ function AuthCodeView({ code, copied, onCopy, onCancel, variant, authUrl }: Auth
           onClick={() => window.open(authUrl, "_blank")}
           className="gap-2"
         >
-          <ExternalLink className="h-4 w-4" />
+          <ArrowSquareOut className="h-4 w-4" />
           Open Plex
         </Button>
       )}
@@ -121,6 +127,8 @@ interface AuthViewProps {
   setQcCode: (val: string | null) => void;
   sessionCodeParam: string | null;
   hasQuickConnect: boolean;
+  /** Only true when Quick Connect is the alternative door — see `passwordFormHidden()`. */
+  hidePasswordForm: boolean;
   isExperimental: boolean;
   onProfilePictureChange?: (base64: string | null) => void;
   activeTab: string,
@@ -156,6 +164,7 @@ export function AuthView({
   setQcCode,
   sessionCodeParam,
   hasQuickConnect,
+  hidePasswordForm,
   isExperimental,
   onProfilePictureChange,
   activeTab,
@@ -205,8 +214,10 @@ export function AuthView({
         ) : (
           <form onSubmit={handleLogin} className="space-y-3">
             <CardDescription>
-              {isPlex 
+              {isPlex
                 ? 'Sign in to link with your Plex account'
+                : hidePasswordForm
+                ? `Sign in with ${providerName} Quick Connect`
                 : `Enter your ${providerName} credentials`
               }
             </CardDescription>
@@ -239,6 +250,13 @@ export function AuthView({
                   {loading ? "Creating PIN..." : "Sign in with PIN"}
                 </Button>
               </>
+            ) : hidePasswordForm ? (
+              // Password sign-in is switched off on this install (HIDE_PASSWORD_LOGIN) and Quick
+              // Connect is the door below. Say so instead of leaving a form with no explanation.
+              <p className="text-xs text-muted-foreground">
+                Password sign-in is turned off on this server. Start Quick Connect here and approve
+                the code in {providerName} to continue.
+              </p>
             ) : (
               <>
                 <Input
@@ -261,14 +279,16 @@ export function AuthView({
 
             {hasQuickConnect && !isPlex && (
               <>
-                <div className="relative py-1">
-                  <div className="absolute inset-0 flex items-center">
-                    <span className="w-full border-t border-border" />
+                {!hidePasswordForm && (
+                  <div className="relative py-1">
+                    <div className="absolute inset-0 flex items-center">
+                      <span className="w-full border-t border-border" />
+                    </div>
+                    <div className="relative flex justify-center text-[10px] uppercase">
+                      <span className="bg-card px-2 text-muted-foreground">Or</span>
+                    </div>
                   </div>
-                  <div className="relative flex justify-center text-[10px] uppercase">
-                    <span className="bg-card px-2 text-muted-foreground">Or</span>
-                  </div>
-                </div>
+                )}
                 <Button
                   type="button"
                   variant="outline"
@@ -282,7 +302,7 @@ export function AuthView({
             )}
             {isExperimental && (
               <Alert className="max-w-full mt-2 ">
-                <AlertTriangleIcon className="text-amber-600!"/>
+                <Warning className="text-amber-600!"/>
                 <AlertTitle className="whitespace-nowrap">Experimental provider integration</AlertTitle>
                 <AlertDescription className="text-xs">
                   Certain features may not work as expected.

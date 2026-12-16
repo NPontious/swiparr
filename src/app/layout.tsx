@@ -1,6 +1,6 @@
 import './globals.css'
 import type { Metadata, Viewport } from 'next'
-import { JetBrains_Mono, Zalando_Sans } from 'next/font/google'
+import { Golos_Text, JetBrains_Mono } from 'next/font/google'
 import { Providers } from '@/components/providers'
 import { getAsyncRuntimeConfig } from '@/lib/server/runtime-config'
 import { TouchProvider } from '@/components/ui/hybrid-tooltip'
@@ -9,18 +9,17 @@ import { config as appConfig } from "@/lib/config";
 import { Suspense } from 'react';
 import { RuntimeConfigScript } from '@/components/RuntimeConfigScript';
 
-const sansFlex = Zalando_Sans({
+const sansFlex = Golos_Text({
   subsets: ['latin'],
   display: 'swap',
-  variable: '--font-sans',
+  variable: '--font-golos',
   adjustFontFallback: true,
-  fallback: ["Arial", "Times New Roman"],
 })
 
 const jetbrainsMono = JetBrains_Mono({
   subsets: ['latin'],
   display: 'swap',
-  variable: '--font-mono',
+  variable: '--font-jetbrains',
 })
 
 export const viewport: Viewport = {
@@ -29,6 +28,7 @@ export const viewport: Viewport = {
   maximumScale: 1,
   userScalable: false,
   viewportFit: 'cover',
+  colorScheme: 'light dark',
   themeColor: [
     { media: '(prefers-color-scheme: light)', color: '#ffffff' },
     { media: '(prefers-color-scheme: dark)', color: '#141414' },
@@ -43,32 +43,41 @@ export async function generateMetadata(): Promise<Metadata> {
   return {
     metadataBase: new URL(url),
     title: {
-      default: "Swiparr",
-      template: "%s | Swiparr"
+      default: "Messer Swipe",
+      template: "%s | Messer Swipe"
     },
     description: tagline,
-    appleWebApp: { capable: true, title: "Swiparr", statusBarStyle: "black-translucent" },
+    appleWebApp: { capable: true, title: "Messer Swipe", statusBarStyle: "black-translucent" },
     icons: {
-      icon: `${basePath}/favicon.ico`,     
-      shortcut: `${basePath}/icon1.png`,   
-      apple: `${basePath}/apple-icon.png`,
+      icon: [
+        { url: `${basePath}/favicon.svg`, type: "image/svg+xml" },
+        { url: `${basePath}/favicon-32.png`, sizes: "32x32", type: "image/png" },
+      ],
+      shortcut: `${basePath}/favicon-32.png`,
+      apple: `${basePath}/apple-touch-icon.png`,
     },
     openGraph: {
-      title: "Swiparr – Discover what to watch next",
+      title: "Messer Swipe – Discover what to watch next",
       description: tagline,
       url: url,
-      siteName: "Swiparr",
+      siteName: "Messer Swipe",
+      images: [{ url: `${basePath}/og.png`, width: 1200, height: 630, alt: "Messer Swipe" }],
       locale: "en_US",
       type: "website",
     },
     twitter: {
       card: "summary_large_image",
-      title: "Swiparr – Discover what to watch next",
+      title: "Messer Swipe – Discover what to watch next",
       description: tagline,
     },
   };
 }
 
+
+// next-themes owns the class; this script only renames the key it reads. `theme` was its default
+// before the canon's `messer-theme` (STANDARD 3.6), so an existing choice is moved once, before
+// next-themes' own blocking script runs, instead of being silently forgotten.
+const themeKeyBoot = `try{var t=localStorage.getItem("messer-theme");if(!t){var o=localStorage.getItem("theme");if(o){localStorage.setItem("messer-theme",o);localStorage.removeItem("theme");t=o}}}catch(e){}`;
 
 export default async function RootLayout({
   children,
@@ -80,6 +89,7 @@ export default async function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: themeKeyBoot }} />
         <Suspense>
           <RuntimeConfigScript />
         </Suspense>
@@ -89,6 +99,7 @@ export default async function RootLayout({
 
         <Providers
           attribute="class"
+          storageKey="messer-theme"
           defaultTheme="system"
           enableSystem
           disableTransitionOnChange
