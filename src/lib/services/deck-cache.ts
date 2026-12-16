@@ -61,6 +61,7 @@ export function deckFiltersKey(filters: Filters | null | undefined, extra: Recor
     status: filters?.status,
     started: filters?.started,
     sortBy: filters?.sortBy,
+    providerFilter: filters?.providerFilter,
     ...extra,
   };
 }

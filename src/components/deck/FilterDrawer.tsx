@@ -43,6 +43,7 @@ import {
 import {
   HYBRID_SORT,
   RUNTIME_MAX,
+  defaultProviderFilter,
   effectiveDefaultSort,
   filtersFromState,
   hybridMergeActive,
@@ -53,7 +54,7 @@ import {
   type FilterState,
 } from "@/lib/filters";
 import { HybridTooltip, HybridTooltipTrigger, HybridTooltipContent } from "@/components/ui/hybrid-tooltip";
-import type { DeckMode } from "@/types/session";
+import type { SourceFilter } from "@/types/session";
 
 interface FilterDrawerProps {
   open: boolean;
@@ -88,6 +89,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
   const [selectedLanguages, setSelectedLanguages] = useState<string[]>(DEFAULT_LANGUAGES);
   const [showAllLanguages, setShowAllLanguages] = useState(false);
   const [sortBy, setSortBy] = useState<string>("Trending");
+  const [providerFilter, setProviderFilter] = useState<SourceFilter>("library");
   const [unplayedOnly, setUnplayedOnly] = useState<boolean>(true);
   const [yearRange, setYearRange] = useState<[number, number]>([1900, new Date().getFullYear()]);
   const [runtimeRange, setRuntimeRange] = useState<[number, number]>([0, RUNTIME_MAX]);
@@ -97,8 +99,8 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
 
   const { data: session } = useSession();
   const defaultSort = session?.provider === ProviderType.TMDB ? "Popular" : "Trending"; // Popular works better with TMDB
-  const isTmdb = session?.provider === ProviderType.TMDB;
   const { capabilities, tmdbDefaultRegion } = useRuntimeConfig();
+  const isTmdb = session?.provider === ProviderType.TMDB || (capabilities.hasStreamingSettings && session?.provider === ProviderType.JELLYFIN && providerFilter !== "library");
   const { data: userSettings } = useUserSettings();
   // Any provider with streaming settings (TMDB, or Jellyfin in hybrid mode) has a watch region
   const watchRegion = capabilities.hasStreamingSettings ? (userSettings?.watchRegion || tmdbDefaultRegion) : undefined;
@@ -161,19 +163,9 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
    * believed it was hybrid, hid every sort but Random, and forced Random into the
    * saved filters. Selecting a service is what starts a merge.
    */
-  const hybridMerge = hybridMergeActive(filterContext, selectedWatchProviders);
-  const sortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders);
-
-  /**
-   * A sort that was only its mode's default follows the mode; a real choice stays.
-   * Selecting or clearing services flips the merge on and off, and the locked
-   * "Random" used to survive the flip and be stored as if the user had picked it.
-   */
-  const sortForSelection = (nextSelection: string[], currentSort: string) => {
-    const previousDefault = effectiveDefaultSort(filterContext, selectedWatchProviders);
-    const upcomingDefault = effectiveDefaultSort(filterContext, nextSelection);
-    return currentSort === previousDefault ? upcomingDefault : currentSort;
-  };
+  const hybridMerge = hybridMergeActive(filterContext, selectedWatchProviders, providerFilter);
+  const sortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders, providerFilter);
+  const isEpisodeDeck = mediaKinds.length === 1 && mediaKinds[0] === "series" && showUnit === "episode";
 
   const sortOptions = useMemo(() => {
     if (hybridMerge) return [HYBRID_SORT];
@@ -203,6 +195,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
     setThemeFilterMode(next.themeMode);
     setSelectedLanguages(next.languages);
     setSortBy(next.sortBy);
+    setProviderFilter(next.providerFilter);
     setUnplayedOnly(next.unplayedOnly);
     setYearRange(next.yearRange);
     setRuntimeRange(next.runtimeRange);
@@ -232,6 +225,7 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
     themeMode: themeFilterMode,
     languages: selectedLanguages,
     sortBy,
+    providerFilter,
     unplayedOnly,
     yearRange,
     runtimeRange,
@@ -241,8 +235,21 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
   const filtersKey = stableFiltersKey(currentFilters);
 
   const applyWatchProviders = (next: string[]) => {
+    const previousDefaultSource = defaultProviderFilter(filterContext, selectedWatchProviders);
+    const upcomingDefaultSource = defaultProviderFilter(filterContext, next);
+    const nextProviderFilter = providerFilter === previousDefaultSource ? upcomingDefaultSource : providerFilter;
+    const previousSortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders, providerFilter);
+    const upcomingSortDefault = effectiveDefaultSort(filterContext, next, nextProviderFilter);
     setSelectedWatchProviders(next);
-    setSortBy((current) => sortForSelection(next, current));
+    setProviderFilter(nextProviderFilter);
+    setSortBy((current) => (current === previousSortDefault ? upcomingSortDefault : current));
+  };
+
+  const applyProviderFilter = (next: SourceFilter) => {
+    const previousSortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders, providerFilter);
+    const upcomingSortDefault = effectiveDefaultSort(filterContext, selectedWatchProviders, next);
+    setProviderFilter(next);
+    setSortBy((current) => (current === previousSortDefault ? upcomingSortDefault : current));
   };
 
   useEffect(() => {
@@ -494,7 +501,13 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                                 variant={showUnit === unit ? "default" : "outline"}
                                 className={`text-xs py-1 px-3 rounded-none transition-colors ${enabled ? "cursor-pointer" : "cursor-not-allowed opacity-40"}`}
                                 aria-disabled={!enabled}
-                                onClick={() => enabled && setShowUnit(unit)}
+                                onClick={() => {
+                                  if (!enabled) return;
+                                  setShowUnit(unit);
+                                  if (unit === "episode" && !mediaKinds.includes("movie") && providerFilter === "tmdb") {
+                                    applyProviderFilter("library");
+                                  }
+                                }}
                               >
                                 {label}
                               </Badge>
@@ -564,6 +577,37 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                   )}
                 </div>
 
+                {/* Source Section (Hybrid-capable instances: Jellyfin + TMDB token) */}
+                {filterContext.hybridCapable && (
+                  <div className="space-y-2">
+                    <Label className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+                      Source
+                    </Label>
+                    <ToggleGroup
+                      type="single"
+                      variant="outline"
+                      size="sm"
+                      value={isEpisodeDeck ? "library" : providerFilter}
+                      onValueChange={(val) => {
+                        if (!isEpisodeDeck && (val === "library" || val === "tmdb" || val === "both")) {
+                          applyProviderFilter(val);
+                        }
+                      }}
+                      className="flex flex-wrap justify-start"
+                    >
+                      <ToggleGroupItem value="library" disabled={isEpisodeDeck} aria-label="Library Only">
+                        Library Only
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="tmdb" disabled={isEpisodeDeck} aria-label="TMDB Discover">
+                        TMDB Discover
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="both" disabled={isEpisodeDeck} aria-label="Both">
+                        Both
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </div>
+                )}
+
                 {/* Sort Section. A hybrid deck merges the library with streaming
                     catalogues on one seeded shuffle, so it cannot offer a pick:
                     the row states the order and why, instead of showing a choice
@@ -577,9 +621,9 @@ export function FilterDrawer({ open, onOpenChange, currentFilters, onSave }: Fil
                         </Badge>
                       </div>
                       <p className="text-xs text-muted-foreground font-medium">
-                        Your library and the services you picked are merged into one deck, so
-                        the order is always a shuffle. Deselect every service to sort the
-                        library on its own.
+                        {selectedWatchProviders.length > 0
+                          ? "Your library and the services you picked are merged into one deck, so the order is always a shuffle. Deselect every service or switch Source to Library Only to sort on its own."
+                          : "Your library and TMDB Discover are merged into one deck, so the order is always a shuffle. Switch Source to Library Only to sort on its own."}
                       </p>
                     </div>
                   ) : (

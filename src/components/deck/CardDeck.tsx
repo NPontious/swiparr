@@ -110,6 +110,15 @@ export function CardDeck() {
    // Update displayDeck when new items are fetched or filters change
   useEffect(() => {
     if (deck && Array.isArray(deck) && !isLoading) {
+      if (deck.length === 0) {
+        setDisplayDeck([]);
+        setRemovedIds([]);
+        swipedIdsRef.current.clear();
+        setLastSwipe(null);
+        if (isTransitioning) setIsTransitioning(false);
+        return;
+      }
+
       if (isTransitioning) {
         // First batch of data for new filters/mode has arrived
         setDisplayDeck(deck);

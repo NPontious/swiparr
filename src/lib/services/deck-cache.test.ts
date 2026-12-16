@@ -61,3 +61,11 @@ test("a deck for the same session and shape replaces its entry instead of adding
   assert.equal(cache.size, 1);
   assert.deepEqual(cache.getCachedDeck("s", "jellyfin", filters)?.orderedIds, ["b"]);
 });
+
+test("switching source filter changes the deck cache key", () => {
+  const lib = deckFiltersKey({ genres: [], providerFilter: "library" });
+  const tmdb = deckFiltersKey({ genres: [], providerFilter: "tmdb" });
+  const both = deckFiltersKey({ genres: [], providerFilter: "both" });
+  const keys = [lib, tmdb, both].map(filtersFingerprint);
+  assert.equal(new Set(keys).size, 3);
+});
