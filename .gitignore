@@ -32,6 +32,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 !.env.production.local
 
 # vercel
@@ -42,5 +43,18 @@ yarn-error.log*
 next-env.d.ts
 
 swiparr.db
-docs/*
 .env.production.local
+
+# local agent workspace
+.hermes/
+
+# e2e screenshots
+/e2e/shots/
+
+# host-local: one machine's Portal actions and working set
+actions/
+.hermes/
+docs/SKILL.template.md
+
+# The local agent token a dev server writes beside the database. A credential, never a commit.
+.agent-token

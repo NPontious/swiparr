@@ -1,5 +1,6 @@
 import { cacheLife, cacheTag } from "next/cache";
 import { tagProvider } from "@/lib/cache-tags";
+import { isBrowseableCollectionType } from "@/lib/providers/collection-types";
 import { getJellyfinUrl, getAuthenticatedHeaders, apiClient } from "./api";
 import { ProviderType } from "../providers/types";
 
@@ -11,7 +12,7 @@ export async function getCachedYears(accessToken: string, deviceId: string, user
     const res = await apiClient.get(getJellyfinUrl(`/Years`), {
         params: {
             Recursive: true,
-            IncludeItemTypes: "Movie,Series",
+            IncludeItemTypes: "Movie",
             UserId: userId,
             Limit: 500,
             SortBy: "SortName",
@@ -30,7 +31,7 @@ export async function getCachedGenres(accessToken: string, deviceId: string, use
     const res = await apiClient.get(getJellyfinUrl(`/Genres`), {
         params: {
             Recursive: true,
-            IncludeItemTypes: "Movie,Series",
+            IncludeItemTypes: "Movie",
             UserId: userId,
             Limit: 500,
         },
@@ -48,9 +49,11 @@ export async function getCachedLibraries(accessToken: string, deviceId: string, 
         headers: getAuthenticatedHeaders(accessToken, deviceId),
     });
 
-    // Filter to only include Movie and TV libraries
+    // Movie *and* show sections: since 2.0 the deck can swipe series, so filtering
+    // to movies here hid every TV library from Admin → Libraries and left the shows
+    // deck with nothing to read.
     return (res.data.Items || []).filter((lib: any) =>
-        lib.CollectionType === "movies" || lib.CollectionType === "tvshows"
+        isBrowseableCollectionType(lib.CollectionType)
     );
 }
 
@@ -65,7 +68,7 @@ export async function getCachedRatings(accessToken: string, deviceId: string, us
     const res = await apiClient.get(getJellyfinUrl(`/Items/Filters2`), {
         params: {
             UserId: userId,
-            IncludeItemTypes: "Movie,Series",
+            IncludeItemTypes: "Movie",
             Recursive: true,
         },
         headers: getAuthenticatedHeaders(accessToken, deviceId),

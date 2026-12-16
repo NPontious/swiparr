@@ -1,8 +1,18 @@
-export const GITHUB_REPO = "NPontious/swiparr";
+// Names that outlive a rebrand. The product is Messer Swipe; these keys used to carry "swiparr".
+// Renaming the wire format is not free — each one has a documented migration or a reason to stay.
+export const SESSION_COOKIE = "messer-swipe-session";
+export const LEGACY_SESSION_COOKIE = "swiparr-session"; // migrated in proxy.ts
+export const SETTINGS_STORAGE_KEY = "messer-swipe-settings";
+export const LEGACY_SETTINGS_STORAGE_KEY = "swiparr-settings"; // migrated in lib/settings.ts
+export const SSE_LEADER_CHANNEL = "messer-swipe:sse-leader";
+
+export const GITHUB_REPO = "jakobbjelver/messer-swipe";
 export const GITHUB_API_URL = `https://api.github.com/repos/${GITHUB_REPO}`;
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const SUPPORT_URL = "https://buymeacoffee.com/jakobbjelver";
-export const MESSER_STUDIOS_URL = "https://messerstudios.dev";
+// The author, not the studio: the footer links a person and his portfolio.
+export const AUTHOR_URL = "https://jakob.bjelver.se/portfolio";
+export const AUTHOR_NAME = "Jakob Bjelvér";
 
 export const DEFAULT_THEMES = ["Christmas", "Halloween", "Zombie", "Superhero", "Time Travel", "Aliens", "Dystopia", "Cyberpunk", "Space", "Based on Video Game"]
 
@@ -110,5 +120,15 @@ export const POPULAR_TMDB_WATCH_PROVIDER_NAMES = [
 ];
 
 export const ALLOWED_DEFAULT_PLEX_IMAGE_URL = "https://metadata-static.plex.tv";
+
+// Hybrid deck (library provider + TMDB streaming catalogs)
+// Typed prefixes keep a TMDB movie id and a TMDB series id apart in one string:
+// `tmdb:movie:550` and `tmdb:tv:1399`. `TMDB_ID_PREFIX` is the movie prefix kept
+// under its old name because likes/hidden rows already store it.
+export const TMDB_MOVIE_ID_PREFIX = "tmdb:movie:";
+export const TMDB_TV_ID_PREFIX = "tmdb:tv:";
+export const TMDB_ID_PREFIX = TMDB_MOVIE_ID_PREFIX;
+export const HYBRID_MONETIZATION_TYPES = "flatrate|free|ads";
+export const HYBRID_TMDB_MAX_PAGES_PER_PROVIDER = 15;
 
 export const DEFAULT_LANGUAGES = ["en"]; // English default for selection highlighting

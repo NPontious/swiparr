@@ -20,8 +20,10 @@ export interface RuntimeConfig {
   enableDebug: boolean;
   tmdbDefaultRegion: string;
   useStaticFilters: boolean;
-  radarrUrl?: string;
-  sonarrUrl?: string;
+  /** Largest poster width a client may ask for (issue #94). */
+  maxImageWidth: number;
+  /** `HIDE_PASSWORD_LOGIN`: the login view asks `passwordFormHidden()` whether it may obey. */
+  hidePasswordLogin: boolean;
   /** Admin-configured server URL for each provider (may be empty) */
   providerUrls?: {
     jellyfin: string;
@@ -32,17 +34,43 @@ export interface RuntimeConfig {
 
 
 /**
+ * Which providers can offer region + streaming-provider settings.
+ *
+ * Jellyfin gains them when a TMDB token is configured (the hybrid deck). A plain
+ * TMDB instance has the same controls: TMDB discover takes `watch_region` and
+ * `with_watch_providers` for every catalogue, so hiding the Region dropdown there
+ * was a UI limit, not a service one.
+ */
+export function gainsStreamingSettings(provider: ProviderType, hasTmdbToken: boolean): boolean {
+  if (!hasTmdbToken) return false;
+  return provider === ProviderType.JELLYFIN || provider === ProviderType.TMDB;
+}
+
+/**
+ * Capabilities for a provider, adjusted for instance-level configuration.
+ * Server-side only source of truth - the client receives the result via
+ * window.__MESSER_SWIPE_CONFIG__.
+ */
+export function getEffectiveCapabilities(provider: ProviderType): ProviderCapabilities {
+  const base = PROVIDER_CAPABILITIES[provider] || PROVIDER_CAPABILITIES[ProviderType.JELLYFIN];
+  if (gainsStreamingSettings(provider, !!config.TMDB_ACCESS_TOKEN)) {
+    return { ...base, hasStreamingSettings: true };
+  }
+  return base;
+}
+
+/**
  * Shared logic to get the config.
- * In the browser, it retrieves from window.__SWIPARR_CONFIG__.
+ * In the browser, it retrieves from window.__MESSER_SWIPE_CONFIG__.
  * On the server, it uses env vars.
  */
 export function getRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
-  if (typeof window !== 'undefined' && window.__SWIPARR_CONFIG__) {
-    return window.__SWIPARR_CONFIG__;
+  if (typeof window !== 'undefined' && window.__MESSER_SWIPE_CONFIG__) {
+    return window.__MESSER_SWIPE_CONFIG__;
   }
 
   const provider = (overrides?.provider || config.app.provider) as ProviderType;
-  const capabilities = PROVIDER_CAPABILITIES[provider] || PROVIDER_CAPABILITIES[ProviderType.JELLYFIN];
+  const capabilities = getEffectiveCapabilities(provider);
 
   const providerLock = config.app.providerLock;
   
@@ -58,8 +86,8 @@ export function getRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCon
     enableDebug: config.ENABLE_DEBUG,
     tmdbDefaultRegion: config.TMDB_DEFAULT_REGION || DEFAULT_TMDB_REGION,
     useStaticFilters: config.USE_STATIC_FILTERS,
-    radarrUrl: config.RADARR_URL,
-    sonarrUrl: config.SONARR_URL,
+    maxImageWidth: config.images.maxWidth,
+    hidePasswordLogin: config.auth.hidePasswordLogin,
     providerUrls: {
       jellyfin: config.JELLYFIN_URL || '',
       emby: config.EMBY_URL || '',
@@ -79,7 +107,7 @@ export function getRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCon
  */
 declare global {
   interface Window {
-    __SWIPARR_CONFIG__?: RuntimeConfig;
+    __MESSER_SWIPE_CONFIG__?: RuntimeConfig;
   }
 }
 
@@ -90,5 +118,5 @@ export function useRuntimeConfig(): RuntimeConfig {
   if (typeof window === 'undefined') {
     return getRuntimeConfig();
   }
-  return window.__SWIPARR_CONFIG__ || getRuntimeConfig();
+  return window.__MESSER_SWIPE_CONFIG__ || getRuntimeConfig();
 }

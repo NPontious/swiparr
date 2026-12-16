@@ -9,7 +9,15 @@ import {
     CollapsibleContent,
     CollapsibleTrigger,
 } from "@/components/ui/collapsible"
-import { Tv, Check, Loader2, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import {
+  Television,
+  Check,
+  CircleNotch,
+  CaretDown,
+  CaretRight,
+  MagnifyingGlass,
+  X,
+} from "@phosphor-icons/react/dist/ssr";
 import { toast } from "sonner";
 import { getErrorMessage, cn } from "@/lib/utils";
 import { Spinner } from "@/components/ui/spinner"
@@ -142,11 +150,6 @@ export function StreamingSettings() {
     };
 
     const saveSettings = async (region: MediaRegion | null = selectedRegion) => {
-        if (selectedProviders.length === 0) {
-            toast.error("At least one streaming service must be selected");
-            return;
-        }
-
         toast.promise(updateSettingsMutation.mutateAsync({
             watchRegion: region?.Id || tmdbDefaultRegion,
             watchProviders: selectedProviders,
@@ -164,14 +167,13 @@ export function StreamingSettings() {
         return (
             <SettingsSection title="Streaming">
                 <div className="flex items-center justify-center py-4">
-                    <Loader2 className="size-6 animate-spin text-muted-foreground" />
+                    <CircleNotch className="size-6 animate-spin text-muted-foreground" />
                 </div>
             </SettingsSection>
         );
     }
 
     const handleSaveSelectedRegion = (region: MediaRegion | null) => {
-        console.log("Selected region:", region);
         setSelectedRegion(region);
         saveSettings(region);
     }
@@ -179,7 +181,9 @@ export function StreamingSettings() {
     return (
         <SettingsSection title="Streaming">
             <div className="space-y-6">
-                <div className="flex flex-col items-end gap-4">
+                {/* Right-aligned in a scroll panel: `me-1` keeps the trigger's focus ring off
+                    the clip edge it would otherwise share with the scrollbar. */}
+                <div className="flex flex-col items-end gap-4 me-1">
                     <div className="w-full space-y-0.5">
                         <div className="flex items-center gap-1.5">
                             <div className="text-sm font-medium">Region</div>
@@ -195,7 +199,7 @@ export function StreamingSettings() {
                         items={regions}
                         itemToStringValue={(r: MediaRegion) => r?.Name || ""}
                     >
-                        <ComboboxTrigger className="grid grid-cols-[1fr_auto] h-9 w-44 items-center justify-between rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs transition-colors hover:bg-muted/20 focus:outline-none focus:ring-1 focus:ring-ring">
+                        <ComboboxTrigger className="grid grid-cols-[1fr_auto] h-9 w-44 items-center justify-between rounded-md border border-input bg-transparent px-3 py-2 text-sm transition-colors hover:bg-muted/20 focus:outline-none focus:ring-1 focus:ring-ring">
                             <div className="flex items-center gap-2 truncate">
                                 {selectedRegion ? (
                                     <>
@@ -236,13 +240,13 @@ export function StreamingSettings() {
                     <CollapsibleTrigger asChild>
                         <button className="flex items-center justify-between w-full group cursor-pointer">
                             <div className="flex items-center gap-2 text-sm font-medium">
-                                <Tv className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                                <Television className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
                                 Streaming Services
                             </div>
                             {isExpanded ? (
-                                <ChevronDown className="size-4 text-muted-foreground" />
+                                <CaretDown className="size-4 text-muted-foreground" />
                             ) : (
-                                <ChevronRight className="size-4 text-muted-foreground" />
+                                <CaretRight className="size-4 text-muted-foreground" />
                             )}
                         </button>
                     </CollapsibleTrigger>
@@ -270,7 +274,7 @@ export function StreamingSettings() {
 
                         <InputGroup className="bg-muted/30 border-input">
                             <InputGroupAddon align="inline-start">
-                                <Search className="size-4" />
+                                <MagnifyingGlass className="size-4" />
                             </InputGroupAddon>
                             <InputGroupInput
                                 placeholder="Search services..."
@@ -293,7 +297,7 @@ export function StreamingSettings() {
 
                         {isLoadingProviders ? (
                             <div className="flex items-center justify-center py-4">
-                                <Loader2 className="size-6 animate-spin text-muted-foreground" />
+                                <CircleNotch className="size-6 animate-spin text-muted-foreground" />
                             </div>
                         ) : (
                             <ScrollArea className="flex-1 overflow-y-auto h-75" viewportRef={handleProvidersViewport}>

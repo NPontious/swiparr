@@ -2,7 +2,9 @@
 
 import * as React from "react"
 import * as SheetPrimitive from "@radix-ui/react-dialog"
-import { XIcon } from "lucide-react"
+import {
+  X,
+} from "@phosphor-icons/react/dist/ssr";
 
 import { cn } from "@/lib/utils"
 import { Button } from "./button"
@@ -59,7 +61,16 @@ function SheetContent({
       <SheetPrimitive.Content
         data-slot="sheet-content"
         className={cn(
-          "bg-background data-[state=open]:animate-in data-[state=closed]:animate-out fixed z-50 flex flex-col gap-4 shadow-lg transition ease-in-out data-[state=closed]:duration-300 data-[state=open]:duration-500",
+          // The canon's one shadow token, the same one popovers wear. shadcn's `shadow-lg` offsets
+          // straight down, so a panel that runs the full height of the viewport hides every pixel
+          // of it; `--shadow-pop` is the design system's elevation and is not a hand-made value.
+          // A dark page and a dark sheet are both `background`; the scrim then makes the page
+          // darker than the panel, so the panel needs one step of elevation to read at all.
+          // `--surface` is the canon's elevated surface (the same one cards and popovers wear).
+          // Motion: one short open (280 ms, the canon ease) instead of a 500 ms slide. No
+          // `transition` class — it transitions `transform` *after* `animate-in` has finished,
+          // which reads as the panel overshooting and settling twice.
+          "bg-background dark:bg-surface data-[state=open]:animate-in data-[state=closed]:animate-out fixed z-50 flex flex-col gap-4 shadow-(--shadow-pop) ease-(--ease) data-[state=closed]:duration-[180ms] data-[state=open]:duration-[280ms]",
           "pt-[env(safe-area-inset-top)]",
           side === "right" &&
           "data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm",
@@ -76,7 +87,7 @@ function SheetContent({
         {children}
         <SheetPrimitive.Close asChild className="ring-offset-background focus:ring-ring data-[state=open]:bg-secondary absolute top-[calc(1rem+env(safe-area-inset-top))] right-[calc(1rem+env(safe-area-inset-right))] rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none">
           <Button variant="outline" size="icon" className="rounded-sm">
-            <XIcon className="size-6" />
+            <X className="size-6" />
             <span className="sr-only">Close</span>
           </Button>
         </SheetPrimitive.Close>

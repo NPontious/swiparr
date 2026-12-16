@@ -1,6 +1,10 @@
 # Changelog
 
-All notable changes to Swiparr will be documented in this file.
+> **This file is historical.** From 1.7.0 on, releases are cut by semantic-release from the commits on
+> `master`, so the authoritative changelog — with notes, diffs and images for every version — is
+> **[GitHub Releases](https://github.com/jakobbjelver/messer-swipe/releases)**. The hand-written entries
+> below stop at 1.0.3 (when the project was called Swiparr) and are kept as history, not as a current
+> version list.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -159,8 +163,8 @@ Based on community discussions and planned development:
 - **Fixed**: Bug fixes
 - **Security**: Security improvements and fixes
 
-For detailed information about each change, see the [GitHub Releases](https://github.com/NPontious/swiparr/releases) page or individual commit history.
+For detailed information about each change, see the [GitHub Releases](https://github.com/jakobbjelver/messer-swipe/releases) page or individual commit history.
 
 ---
 
-**Did we miss something?** Let us know in the [GitHub Discussions](https://github.com/NPontious/swiparr/discussions)!
+**Did we miss something?** Let us know in the [GitHub Discussions](https://github.com/jakobbjelver/messer-swipe/discussions)!

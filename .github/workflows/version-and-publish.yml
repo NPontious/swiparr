@@ -13,12 +13,12 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: npontious/swiparr
+  IMAGE_NAME: jakobbjelver/messer-swipe
 
 jobs:
   release:
     name: Semantic Release (master only)
-    if: github.ref_name == 'master'
+    if: github.ref_name == 'master' && github.repository != 'jakobbjelver/swiparr'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # required to create tags/releases

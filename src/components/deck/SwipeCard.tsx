@@ -1,12 +1,19 @@
 "use client";
-import React, { forwardRef, useRef, memo } from "react";
+import React, { forwardRef, useRef, memo, useState } from "react";
 
 import { MediaItem } from "@/types";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Star, Clock, Percent } from "lucide-react";
+import {
+  Star,
+  Clock,
+  Percent,
+} from "@phosphor-icons/react/dist/ssr";
 import { Direction, FramerTinderCard, TinderCardHandle } from "./FrameTinderCard";
 import { OptimizedImage } from "@/components/ui/optimized-image";
+import { SourceBadges } from "./SourceBadges";
+import { SpoilerPanel } from "./SpoilerPanel";
+import { isSpoilerRisk } from "@/lib/media-kind";
 import { cn, ticksToTime } from "@/lib/utils";
 
 
@@ -26,6 +33,12 @@ export const SwipeCard = memo(forwardRef<TinderCardHandle, SwipeCardProps>(
   function SwipeCard({ item, index, onSwipe, onCardLeftScreen, onClick, preventSwipe = [] }, ref) {
 
     const isFront = index === 0;
+
+    // An unplayed episode gives itself away three times: the still, the episode
+    // title and the synopsis. Reveal is per card and deliberately not persisted —
+    // the next episode deserves the same courtesy.
+    const [revealed, setRevealed] = useState(false);
+    const masked = isSpoilerRisk(item) && !revealed;
 
     // Track the start position of the click/touch
 
@@ -89,32 +102,38 @@ export const SwipeCard = memo(forwardRef<TinderCardHandle, SwipeCardProps>(
             onPointerUp={isFront ? handlePointerUp : undefined}
           >
             <Card className={cn("relative h-full w-full overflow-hidden rounded-3xl border-border select-none isolate transform-gpu", isFront && "shadow-xl")}>
+              {masked ? (
+                <SpoilerPanel
+                  series={item.SeriesName ?? "Episode"}
+                  marker={`S${item.SeasonNumber ?? "?"}E${item.EpisodeNumber ?? "?"}`}
+                  runtime={item.RunTimeTicks ? ticksToTime(item.RunTimeTicks) : undefined}
+                  onReveal={() => setRevealed(true)}
+                />
+              ) : (
+              <>
+              {/* Only the front card is legible; the three behind it are 95 %
+                  covered, so they ask for a thumb instead of a full poster
+                  (three fewer 1200 px decodes per deck, #94/#101). */}
               <div className="absolute inset-0 bg-muted pointer-events-none rounded-3xl">
                 <OptimizedImage
                   src={item.ImageTags?.Primary 
-                    ? `/api/media/image/${item.Id}?tag=${item.ImageTags?.Primary}${item.resolvedProvider ? `&provider=${item.resolvedProvider}` : ''}`
-                    : `/api/media/image/${item.Id}${item.resolvedProvider ? `?provider=${item.resolvedProvider}` : ''}`
+                    ? `/api/media/image/${item.Id}?tag=${item.ImageTags?.Primary}`
+                    : `/api/media/image/${item.Id}`
                   }
                   alt={item.Name}
                   externalId={item.Id}
                   blurDataURL={item.BlurDataURL}
-                  loading={index == 0 ? 'eager' : undefined}
+                  loading={isFront ? "eager" : "lazy"}
+                  fetchPriority={isFront ? "high" : "low"}
+                  decoding="async"
                   className="h-full w-full object-cover rounded-3xl"
                   draggable={false} // Native drag must be disabled
                   height={700}
-                  width={500}
-                  sizes="(max-width: 768px) 100vw, 400px"
+                  width={isFront ? 500 : 320}
+                  sizes={isFront ? "(max-width: 768px) 100vw, 400px" : "160px"}
                 />
                 <div className="absolute inset-x-0 bottom-0 h-2/3 bg-linear-to-t from-neutral-950 via-neutral-950/60 to-transparent" />
               </div>
-
-              {item.resolvedProvider && (
-                <div className="absolute top-4 right-4 z-10 pointer-events-none">
-                  <Badge variant="outline" className="bg-black/50 text-white backdrop-blur-md border-white/10 uppercase tracking-widest text-[10px]">
-                    {item.resolvedProvider}
-                  </Badge>
-                </div>
-              )}
 
               {/* Content Overlay */}
               <div className="absolute bottom-0 left-0 p-6 text-foreground w-full select-none pointer-events-none">
@@ -123,11 +142,13 @@ export const SwipeCard = memo(forwardRef<TinderCardHandle, SwipeCardProps>(
                     {item.Name}
                   </h2>
                 </div>
-                <div className="flex flex-wrap gap-2 mb-3">
+                {/* Chips must not borrow their height from a neighbour: line-height 0
+                    collapsed a chip that wrapped alone onto row two. */}
+                <div className="flex flex-wrap items-center gap-2 mb-3">
                   {!!item.Genres?.[0] && (
                     <Badge
                       variant="secondary"
-                      className="text-neutral-100 text-xs/0 bg-primary/20 border border-primary/10 hover:bg-primary/30"
+                      className="text-neutral-100 bg-primary/20 border border-primary/10 hover:bg-primary/30"
                     >
                       {item.Genres[0]}
                     </Badge>
@@ -135,28 +156,47 @@ export const SwipeCard = memo(forwardRef<TinderCardHandle, SwipeCardProps>(
                   {!!item.ProductionYear && (
                     <Badge
                       variant="secondary"
-                      className="bg-neutral-600/70 text-xs/0 hover:bg-accent text-neutral-100 border-0 flex"
+                      className="bg-neutral-600/70 hover:bg-accent text-neutral-100 border-0 flex"
                     >
                       {item.ProductionYear}
                     </Badge>
                   )}
                   {!!item.CommunityRating && ratingDisplay !== null && (
-                    <Badge variant="outline" className="gap-1 text-xs/0 border-neutral-700/70 bg-neutral-700/20 text-neutral-100">
-                      {isRottenTomatoes ? <Percent className="w-3 h-3 mb-px" /> : <Star className="w-3 h-3 fill-neutral-100 mb-px" />}
+                    <Badge variant="outline" className="gap-1 border-neutral-700/70 bg-neutral-700/20 text-neutral-100 text-[10px] font-semibold uppercase tracking-wider">
+                      {isRottenTomatoes ? <Percent weight="fill" className="w-3 h-3 text-neutral-100 mb-px" /> : <Star weight="fill" className="w-3 h-3 text-neutral-100 mb-px" />}
                       {ratingDisplay}{isRottenTomatoes ? "%" : ""}
                     </Badge>
                   )}
                    {!!item.RunTimeTicks && (
-                    <Badge variant="outline" className="gap-1 text-xs/0 border-neutral-700/70 bg-neutral-700/20 text-neutral-100">
+                    <Badge variant="outline" className="gap-1 border-neutral-700/70 bg-neutral-700/20 text-neutral-100 text-[10px] font-semibold uppercase tracking-wider">
                       <Clock className="w-3 h-3 mb-px" />
                       {ticksToTime(item.RunTimeTicks)}
                     </Badge>
                   )}
+                  {item.Kind === "series" && !!item.SeasonCount && (
+                    <Badge variant="outline" className="gap-1 border-neutral-700/70 bg-neutral-700/20 text-neutral-100 text-[10px] font-semibold uppercase tracking-wider tabular-nums">
+                      {item.SeasonCount}S
+                      {typeof item.EpisodeCount === "number" && ` · ${item.EpisodeCount}E`}
+                    </Badge>
+                  )}
+                  {item.Kind === "series" && !!item.Status && (
+                    <Badge variant="outline" className="gap-1 border-neutral-700/70 bg-neutral-700/20 text-neutral-100 text-[10px] font-semibold uppercase tracking-wider">
+                      {item.Status === "continuing" ? "Continuing" : item.Status === "ended" ? "Ended" : "Upcoming"}
+                    </Badge>
+                  )}
+                  {item.Kind === "episode" && typeof item.SeasonNumber === "number" && (
+                    <Badge variant="outline" className="gap-1 border-neutral-700/70 bg-neutral-700/20 text-neutral-100 text-[10px] font-semibold uppercase tracking-wider tabular-nums">
+                      S{item.SeasonNumber} · E{item.EpisodeNumber ?? "?"}
+                    </Badge>
+                  )}
+                  <SourceBadges item={item} />
                 </div>
-                <p className="line-clamp-3 text-sm text-neutral-400">
+                <p className="line-clamp-3 whitespace-pre-line text-sm text-neutral-400">
                   {item.Overview}
                 </p>
               </div>
+              </>
+              )}
 
             </Card>
           </div>

@@ -4,6 +4,7 @@ import {
   MediaGenre, 
   MediaYear, 
   MediaRating,
+  MediaKind,
   WatchProvider,
   MediaRegion
 } from "@/types/media";
@@ -25,6 +26,12 @@ export interface ProviderCapabilities {
   isExperimental: boolean;
   hasStreamingSettings: boolean; // TMDB specific streaming/region filters
   isAdminPanel: boolean; // Jellyfin/Emby/Plex server management
+  // Shows (2.0). Declared true only once the provider actually implements it —
+  // these flags gate the deck modes, so a premature true shows an empty deck.
+  hasSeries: boolean;
+  hasSeasons: boolean;
+  hasProgress: boolean;
+  hasNextUp: boolean;
 }
 
 export const PROVIDER_CAPABILITIES: Record<ProviderType, ProviderCapabilities> = {
@@ -38,6 +45,10 @@ export const PROVIDER_CAPABILITIES: Record<ProviderType, ProviderCapabilities> =
     isExperimental: false,
     hasStreamingSettings: false,
     isAdminPanel: true,
+    hasSeries: true,
+    hasSeasons: true,
+    hasProgress: true,
+    hasNextUp: true,
   },
   [ProviderType.EMBY]: {
     hasAuth: true,
@@ -49,6 +60,11 @@ export const PROVIDER_CAPABILITIES: Record<ProviderType, ProviderCapabilities> =
     isExperimental: true,
     hasStreamingSettings: false,
     isAdminPanel: true,
+    // Same API surface as Jellyfin, sharing its mapper and request shaping.
+    hasSeries: true,
+    hasSeasons: true,
+    hasProgress: true,
+    hasNextUp: true,
   },
   [ProviderType.PLEX]: {
     hasAuth: true,
@@ -60,6 +76,11 @@ export const PROVIDER_CAPABILITIES: Record<ProviderType, ProviderCapabilities> =
     isExperimental: false,
     hasStreamingSettings: false,
     isAdminPanel: true,
+    // type=2/3/4, /children and /library/onDeck are implemented.
+    hasSeries: true,
+    hasSeasons: true,
+    hasProgress: true,
+    hasNextUp: false,
   },
   [ProviderType.TMDB]: {
     hasAuth: false,
@@ -71,12 +92,23 @@ export const PROVIDER_CAPABILITIES: Record<ProviderType, ProviderCapabilities> =
     isExperimental: false,
     hasStreamingSettings: true,
     isAdminPanel: false,
+    // discover/tv, tv/{id} and season detail are implemented; TMDB has no
+    // progress data at all, so Continue and next-up stay off.
+    hasSeries: true,
+    hasSeasons: true,
+    hasProgress: false,
+    hasNextUp: false,
   },
 };
 
 
 export interface SearchFilters {
-  mediaType?: "movie" | "tv" | "both";
+  /** Content kinds to fetch. Absent means movies (the pre-2.0 behaviour). */
+  kinds?: MediaKind[];
+  /** Series airing state, when the provider supports it. */
+  status?: ("continuing" | "ended")[];
+  /** Series watch state for the Continue/Start decks. */
+  started?: "any" | "notStarted" | "inProgress";
   genres?: string[];
   excludedGenres?: string[];
   years?: number[];
@@ -93,8 +125,28 @@ export interface SearchFilters {
   themes?: string[];
   excludedThemes?: string[];
   tmdbLanguages?: string[];
+  watchMonetizationTypes?: string;
   limit?: number;
   offset?: number;
+}
+
+/**
+ * How many children to ask a provider for, and which ones.
+ *
+ * Every field is a request to narrow at the source, because the alternative is
+ * what the episodes deck used to do: fetch a show's whole episode list (Simpsons:
+ * 816) to show twenty. A provider that cannot honour one ignores it and the
+ * service filters in memory, so no adapter has to implement all of them.
+ */
+export interface ChildrenOptions {
+  /** One season only; absent means "every season". */
+  season?: number;
+  /** Ask for at most this many, newest-first providers permitting. */
+  limit?: number;
+  /** Only episodes the user has not watched (Jellyfin/Emby: IsPlayed=false). */
+  unwatchedOnly?: boolean;
+  /** Let the server pick (SortBy=Random) instead of returning air order. */
+  random?: boolean;
 }
 
 export interface MediaProvider {
@@ -104,6 +156,12 @@ export interface MediaProvider {
   // Items
   getItems(filters: SearchFilters, auth?: AuthContext): Promise<MediaItem[]>;
   getItemDetails(id: string, auth?: AuthContext, options?: { includeUserState?: boolean }): Promise<MediaItem>;
+
+  // Shows (2.0). Optional: a provider declares support through its capability flags.
+  /** Seasons or episodes of a series, in air order. */
+  getChildren?(seriesId: string, kind: "season" | "episode", auth?: AuthContext, options?: ChildrenOptions): Promise<MediaItem[]>;
+  /** The next unwatched episode per series (Jellyfin/Emby NextUp, Plex onDeck). */
+  getNextUp?(auth?: AuthContext, limit?: number): Promise<MediaItem[]>;
   
   // Metadata
   getGenres(auth?: AuthContext): Promise<MediaGenre[]>;

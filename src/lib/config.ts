@@ -27,6 +27,9 @@ const envSchema = z.object({
   // Auth & Security
   AUTH_SECRET: z.string().min(32, "AUTH_SECRET must be at least 32 characters").optional(),
   USE_SECURE_COOKIES: z.preprocess((val) => val === 'true', z.boolean()).default(false),
+  // Hides the username/password form where Quick Connect is the only door (#31). Ignored on a
+  // provider without Quick Connect — see src/lib/login-mode.ts.
+  HIDE_PASSWORD_LOGIN: z.preprocess((val) => val === 'true', z.boolean()).default(false),
   ALLOW_PRIVATE_PROVIDER_URLS: z.preprocess((val) => val === 'true', z.boolean()).default(false),
   PLEX_IMAGE_ALLOWED_HOSTS: z.string().optional(),
   ADMIN_USERNAME: z.string().optional(),
@@ -37,14 +40,28 @@ const envSchema = z.object({
   // Provider Specific
   TMDB_ACCESS_TOKEN: z.string().optional(),
   TMDB_DEFAULT_REGION: z.string().optional(),
+  TMDB_ALLOWED_WATCH_PROVIDERS: z.string().optional(),
   PLEX_TOKEN: z.string().optional(),
-  RADARR_URL: z.string().optional(),
-  SONARR_URL: z.string().optional(),
 
   // UI / Proxy
   URL_BASE_PATH: z.string().default(''),
-  APP_PUBLIC_URL: z.string().default('swiparr.com'),
+  APP_PUBLIC_URL: z.string().default('swipe.messer.wtf'),
   JELLYFIN_USE_WATCHLIST: z.preprocess((val) => val === 'true', z.boolean()).default(false),
+
+  // Images (issue #94): how large a poster a client may ask for, how many image
+  // fetches may hit the media server at once, and how long one may take.
+  MAX_IMAGE_WIDTH: z.preprocess(
+    (val) => (val === undefined || val === '' || !Number.isFinite(Number(val)) ? undefined : Number(val)),
+    z.number().int().min(160).max(1920).default(960)
+  ),
+  IMAGE_CONCURRENCY: z.preprocess(
+    (val) => (val === undefined || val === '' || !Number.isFinite(Number(val)) ? undefined : Number(val)),
+    z.number().int().min(1).max(16).default(3)
+  ),
+  IMAGE_TIMEOUT_MS: z.preprocess(
+    (val) => (val === undefined || val === '' || !Number.isFinite(Number(val)) ? undefined : Number(val)),
+    z.number().int().min(1000).max(60000).default(12000)
+  ),
 
   APP_VERSION: z.string().optional(),
   NEXT_PUBLIC_APP_VERSION: z.string().optional(),
@@ -61,6 +78,7 @@ const parsedEnv = envSchema.parse(process.env);
 // Calculated values
 const getDefaultDbPath = () => {
   if (parsedEnv.NODE_ENV === 'production') {
+    // The database file keeps its old name: it is a data path on a mounted volume, not a brand.
     return 'file:/app/data/swiparr.db';
   }
   return 'file:swiparr.db';
@@ -103,10 +121,16 @@ export const config = {
     providerLock: parsedEnv.PROVIDER_LOCK,
     useWatchlist: parsedEnv.JELLYFIN_USE_WATCHLIST,
   },
+  images: {
+    maxWidth: parsedEnv.MAX_IMAGE_WIDTH,
+    concurrency: parsedEnv.IMAGE_CONCURRENCY,
+    timeoutMs: parsedEnv.IMAGE_TIMEOUT_MS,
+  },
   auth: {
     secret: parsedEnv.AUTH_SECRET,
     secureCookies: parsedEnv.USE_SECURE_COOKIES,
     adminUsername: ADMIN_USERNAME,
+    hidePasswordLogin: parsedEnv.HIDE_PASSWORD_LOGIN,
   },
   security: {
     allowPrivateProviderUrls: parsedEnv.ALLOW_PRIVATE_PROVIDER_URLS,

@@ -5,6 +5,7 @@ import { getSessionOptions } from "@/lib/session";
 import { SessionData } from "@/types";
 import { AuthService } from "@/lib/services/auth-service";
 import { getMediaProvider } from "@/lib/providers/factory";
+import { detailsIdFor, resolveItemSource } from "@/lib/providers/item-source";
 import { handleApiError } from "@/lib/api-utils";
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -20,11 +21,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   try {
     const searchParams = request.nextUrl.searchParams;
     const imageType = searchParams.get("imageType") || "Primary";
-    const requestedProvider = searchParams.get("provider");
     const creds = await AuthService.getEffectiveCredentials(session);
-    const provider = getMediaProvider(requestedProvider || creds.provider);
-    
-    const blurDataURL = await provider.getBlurDataUrl(id, imageType, creds);
+    // Hybrid decks contain tmdb:-prefixed streaming-only items
+    const { providerType } = resolveItemSource(id, creds.provider);
+    const provider = getMediaProvider(providerType);
+
+    const blurDataURL = await provider.getBlurDataUrl(detailsIdFor(id, providerType), imageType, creds);
     
     if (!blurDataURL) return new NextResponse("Not found", { status: 404 });
 

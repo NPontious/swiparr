@@ -7,9 +7,24 @@ import { getMediaProvider } from "@/lib/providers/factory";
 import { ProviderType } from "@/lib/providers/types";
 import { AuthService } from "./auth-service";
 import { ConfigService } from "./config-service";
-import { deckCache } from "./deck-cache";
+import { deckCache, deckFiltersKey, filtersFingerprint } from "./deck-cache";
+import { HybridDeckService } from "./hybrid-deck-service";
 import { logger } from "@/lib/logger";
-import { getRuntimeConfig } from "@/lib/runtime-config";
+import { getRuntimeConfig, getEffectiveCapabilities } from "@/lib/runtime-config";
+import { detailsIdFor, resolveItemSource } from "@/lib/providers/item-source";
+import { deckFetchKinds, deckModeOf, withDeckDefaults } from "@/lib/deck-mode";
+import { canServeContinuation, EPISODE_SHOW_LIMIT, episodeFetchLimit, excludeSwiped, orderEpisodes, seriesIdsFromNextUp, slicePage } from "@/lib/continue-deck";
+import { mapWithConcurrency } from "@/lib/concurrency";
+
+/**
+ * How many items one deterministic deck build may pull from a library.
+ *
+ * Twenty cards do not need ten thousand rows: the build used to page through the
+ * whole library (up to 10 000 items, 100 per request) before the first card could
+ * render. A bounded shortlist, chosen by the server's own random order, is the
+ * same deck for a fraction of the requests and memory.
+ */
+export const DECK_SHORTLIST = 800;
 
 export class MediaService {
   static async getMediaItems(session: SessionData, page: number, limit: number, searchTerm?: string, overrideFilters?: Filters) {
@@ -59,47 +74,27 @@ export class MediaService {
         : session.soloFilters;
     }
 
-    let filteredIncludedLibraries = includedLibraries;
-    if (activeProviderName !== ProviderType.TMDB) {
-      const availableLibraries = await provider.getLibraries(auth);
-      const matchingLibs = availableLibraries.filter((lib: any) => {
-        const isTv = sessionFilters?.mediaType === "tv";
-        const isBoth = sessionFilters?.mediaType === "both";
-        const type = lib.CollectionType;
-        if (activeProviderName === ProviderType.PLEX) {
-          if (isTv) return type === "show";
-          if (isBoth) return type === "movie" || type === "show";
-          return type === "movie";
-        } else {
-          if (isTv) return type === "tvshows";
-          if (isBoth) return type === "movies" || type === "tvshows";
-          return type === "movies";
-        }
-      });
-      
-      if (includedLibraries.length > 0) {
-        const intersection = matchingLibs.filter((l: any) => includedLibraries.includes(l.Id)).map((l: any) => l.Id);
-        filteredIncludedLibraries = intersection.length > 0 ? intersection : matchingLibs.map((l: any) => l.Id);
-      } else {
-        filteredIncludedLibraries = matchingLibs.map((l: any) => l.Id);
-      }
-      
-      logger.info("[MediaService] Library filtering", {
-        mediaType: sessionFilters?.mediaType,
-        includedLibraries,
-        matchingLibs: matchingLibs.map((l: any) => ({ name: l.Name, id: l.Id, type: l.CollectionType })),
-        filteredIncludedLibraries
-      });
-    }
+    // Fill in `deckMode`/`kinds`. A filter object that predates shows has neither;
+    // on a provider with shows that means every kind, not films only. A session with
+    // no filters at all gets the same deck — "no filter" is not "films only".
+    const providerHasSeries = getEffectiveCapabilities(activeProviderName).hasSeries;
+    sessionFilters = sessionFilters
+      ? withDeckDefaults(sessionFilters, providerHasSeries)
+      : providerHasSeries
+        ? ({ kinds: ["movie", "series"], deckMode: "mixed", genres: [] } as Filters)
+        : null;
 
     const { watchProviders, watchRegion } = await this.resolveWatchProviders(session, sessionFilters, auth, activeProviderName);
+    const hybrid = this.isHybridActive(activeProviderName, watchProviders);
     const defaultSort = activeProviderName === ProviderType.TMDB ? "Popular" : "Trending";
 
     // 3. Handle Search
     if (searchTerm) {
       const results = await provider.getItems({ 
+        kinds: sessionFilters?.kinds,
+        started: sessionFilters?.started,
         searchTerm, 
-        libraries: filteredIncludedLibraries.length > 0 ? filteredIncludedLibraries : undefined,
+        libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
         watchProviders,
         watchRegion,
         limit: 20 
@@ -107,90 +102,105 @@ export class MediaService {
       return { items: results, hasMore: false };
     }
 
-    // 4. Handle Session vs Solo Mode
+    // 4. Continuation decks answer "what am I in the middle of" rather than
+    // "what should we watch", so they bypass filters, hybrid merging and the
+    // session/solo split: the provider's own next-up is the whole deck.
+    const deckMode = deckModeOf(sessionFilters);
+    if (deckMode === "continue" || deckMode === "episodes") {
+      const seed = session.sessionCode || session.user?.Id || "solo";
+      return this.getContinuationItems(sessionFilters, auth, provider, excludeIds, page, limit, deckMode, seed);
+    }
+
+    // 5. Handle Session vs Solo Mode
     if (session.sessionCode) {
-      return this.getSessionItems(session.sessionCode, sessionFilters, auth, provider, excludeIds, filteredIncludedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset);
+      return this.getSessionItems(session.sessionCode, sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, hybrid);
     } else {
-      return this.getSoloItems(sessionFilters, auth, provider, excludeIds, filteredIncludedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset);
+      return this.getSoloItems(sessionFilters, auth, provider, excludeIds, includedLibraries, watchProviders, watchRegion, page, limit, effectiveOffset, hybrid);
     }
   }
 
-  private static mergeAndResolveItems(baseItems: MediaItem[], tmdbItems: MediaItem[]): MediaItem[] {
-    const baseMapByTmdbId = new Map<string, MediaItem>();
-    const baseMapByImdbId = new Map<string, MediaItem>();
-    const baseMapByTitleYear = new Map<string, MediaItem>();
-
-    for (const item of baseItems) {
-      if (item.ExternalIds?.TmdbId) baseMapByTmdbId.set(item.ExternalIds.TmdbId, item);
-      if (item.ExternalIds?.ImdbId) baseMapByImdbId.set(item.ExternalIds.ImdbId, item);
-      if (item.Name && item.ProductionYear) {
-        baseMapByTitleYear.set(`${item.Name.toLowerCase()}-${item.ProductionYear}`, item);
-      }
-    }
-
-    const mixed: MediaItem[] = [];
-    const seenIds = new Set<string>();
-
-    const addItem = (item: MediaItem) => {
-      if (!seenIds.has(item.Id)) {
-        seenIds.add(item.Id);
-        mixed.push(item);
-      }
-    };
-
-    const maxLength = Math.max(baseItems.length, tmdbItems.length);
-    for (let i = 0; i < maxLength; i++) {
-      if (i < baseItems.length) addItem(baseItems[i]);
-      if (i < tmdbItems.length) {
-        let tmdbItem = tmdbItems[i];
-        
-        let resolvedBaseItem: MediaItem | undefined;
-        if (tmdbItem.ExternalIds?.TmdbId && baseMapByTmdbId.has(tmdbItem.ExternalIds.TmdbId)) {
-          resolvedBaseItem = baseMapByTmdbId.get(tmdbItem.ExternalIds.TmdbId);
-        } else if (tmdbItem.ExternalIds?.ImdbId && baseMapByImdbId.has(tmdbItem.ExternalIds.ImdbId)) {
-          resolvedBaseItem = baseMapByImdbId.get(tmdbItem.ExternalIds.ImdbId);
-        } else if (tmdbItem.Name && tmdbItem.ProductionYear) {
-          resolvedBaseItem = baseMapByTitleYear.get(`${tmdbItem.Name.toLowerCase()}-${tmdbItem.ProductionYear}`);
-        }
-
-        if (!resolvedBaseItem) {
-          addItem(tmdbItem);
-        }
-      }
-    }
-
-    return mixed;
+  /**
+   * "Continuing" / "Ended" is a property of a show, and no provider filters on it
+   * server-side, so it is applied here. A film is unaffected; a show with unknown
+   * status is kept rather than hidden, because "unknown" is not "ended".
+   */
+  private static filterBySeriesStatus(items: MediaItem[], filters: Filters | null): MediaItem[] {
+    const wanted = filters?.status;
+    if (!wanted?.length) return items;
+    return items.filter((item) => {
+      if (item.Kind !== "series") return true;
+      if (!item.Status) return true;
+      return wanted.includes(item.Status as "continuing" | "ended");
+    });
   }
 
-  private static async getMixedProviderItems(provider: any, auth: any, params: any): Promise<MediaItem[]> {
-    if (auth.provider !== ProviderType.JELLYFIN && auth.provider !== ProviderType.EMBY) {
-      return provider.getItems(params, auth);
+  /**
+   * Continue = the provider's next-up shelf (one episode per show you are in the
+   * middle of). Episodes = the unwatched episodes of those same shows, so the
+   * deck still only offers shows you have actually started.
+   *
+   * Providers without `hasNextUp` get an empty deck rather than an error: a TMDB
+   * instance has no watched state, and an empty Continue row is the honest answer.
+   */
+  private static async getContinuationItems(
+    sessionFilters: Filters | null,
+    auth: any,
+    provider: any,
+    excludeIds: Set<string>,
+    page: number,
+    limit: number,
+    mode: "continue" | "episodes",
+    seed = "solo"
+  ): Promise<{ items: MediaItem[]; hasMore: boolean }> {
+    if (!canServeContinuation(mode, provider.capabilities ?? {})) {
+      // An empty deck is the honest answer for a provider with no watched state;
+      // the client shows the mode-aware empty state instead of an error.
+      return { items: [], hasMore: false };
     }
-    
-    const tmdbProvider = getMediaProvider(ProviderType.TMDB);
-    const tmdbParams = {
-        ...params,
-        sortBy: "Popular",
-    };
 
-    const shouldFetchBase = params.providerFilter !== "tmdb";
-    const shouldFetchTmdb = params.providerFilter !== "library" && params.mediaType !== "tv";
+    const nextUp = await provider.getNextUp(auth, Math.max(limit * 2, 24));
+    const visible = excludeSwiped(nextUp, excludeIds);
 
-    const [baseItems, tmdbItems] = await Promise.all([
-      shouldFetchBase ? provider.getItems(params, auth).catch((e: any) => {
-        logger.error("Error fetching base items for mixed deck:", e);
-        return [];
-      }) : Promise.resolve([]),
-      shouldFetchTmdb ? (
-        tmdbProvider.getItems(tmdbParams, auth).catch((e: any) => {
-          logger.error("Error fetching tmdb items for mixed deck:", e);
-          return [];
-        })
-      ) : Promise.resolve([])
-    ]);
+    if (mode === "continue") {
+      return slicePage(visible, page, limit);
+    }
 
-    const merged = this.mergeAndResolveItems(baseItems, tmdbItems);
-    return merged.slice(0, params.limit || 20);
+    // Shortlist, then a bounded fetch: five shows, at most `episodeFetchLimit`
+    // episodes each, asked for unwatched at the source where the provider can.
+    // The alternative was every episode of every show you are watching.
+    const shows = seriesIdsFromNextUp(visible, EPISODE_SHOW_LIMIT);
+    const perShow = episodeFetchLimit(limit);
+    const batches = await mapWithConcurrency(shows, 2, async (seriesId) => {
+      try {
+        return await provider.getChildren(seriesId, "episode", auth, {
+          unwatchedOnly: true,
+          limit: perShow,
+        });
+      } catch {
+        // A provider that cannot list episodes contributes fewer, not an error.
+        return [] as MediaItem[];
+      }
+    });
+
+    const fetched = batches.flat();
+    // Observable on purpose: this is the number that used to be "every episode of
+    // every show you are watching" (hundreds, sometimes thousands).
+    logger.info(`Episodes deck: ${shows.length} shows × <=${perShow} -> ${fetched.length} episodes fetched`);
+    return slicePage(orderEpisodes(fetched, excludeIds, `${seed}:episodes`), page, limit);
+  }
+
+  /**
+   * Hybrid deck = library provider (Jellyfin) + TMDB streaming catalogs.
+   * Capable when the instance has a TMDB token; active once the user/session
+   * has at least one streaming service selected.
+   */
+  private static isHybridCapable(providerName: string): boolean {
+    return providerName === ProviderType.JELLYFIN
+      && getEffectiveCapabilities(ProviderType.JELLYFIN).hasStreamingSettings;
+  }
+
+  private static isHybridActive(providerName: string, watchProviders: string[] | undefined): boolean {
+    return this.isHybridCapable(providerName) && !!watchProviders?.length;
   }
 
   private static async resolveWatchProviders(session: SessionData, sessionFilters: Filters | null, auth: any, activeProviderName: string) {
@@ -198,7 +208,7 @@ export class MediaService {
     const { tmdbDefaultRegion } = getRuntimeConfig();
     let watchRegion = sessionFilters?.watchRegion || auth.watchRegion || tmdbDefaultRegion;
 
-    if (session.sessionCode && activeProviderName === ProviderType.TMDB) {
+    if (session.sessionCode && (activeProviderName === ProviderType.TMDB || this.isHybridCapable(activeProviderName))) {
       const accumulated = new Set<string>();
       const sessionMembersList = await db.query.sessionMembers.findMany({
         where: eq(sessionMembers.sessionCode, session.sessionCode)
@@ -237,13 +247,24 @@ export class MediaService {
     return { watchProviders, watchRegion };
   }
 
-  private static async getSessionItems(sessionCode: string, sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number) {
+  private static async getSessionItems(sessionCode: string, sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, hybrid: boolean = false) {
     const sortBy = sessionFilters?.sortBy || (auth.provider === ProviderType.TMDB ? "Popular" : "Trending");
 
-    // Handle deterministic Random sort for group sessions
-    if (sortBy === "Random") {
+    // Handle deterministic Random sort for group sessions.
+    // Hybrid decks always take this path: merging two backends with
+    // incompatible pagination only works on a full, seeded-shuffled deck.
+    if (sortBy === "Random" || hybrid) {
+      const currentSession = await db.query.sessions.findFirst({
+        where: eq(sessions.code, sessionCode)
+      });
+
+      if (!currentSession) {
+        throw new Error("Session not found");
+      }
+
+      // Use session's random seed, fallback to code if not present (backwards compatibility)
       return this.getDeterministicRandomItems(
-        sessionCode,
+        { cacheKey: sessionCode, seed: currentSession.randomSeed || sessionCode },
         sessionFilters,
         auth,
         provider,
@@ -252,7 +273,8 @@ export class MediaService {
         watchProviders,
         watchRegion,
         page,
-        limit
+        limit,
+        hybrid
       );
     }
 
@@ -283,7 +305,9 @@ export class MediaService {
           provider: auth.provider,
         });
       }
-      fetchedItems = await this.getMixedProviderItems(provider, auth, {
+      fetchedItems = await provider.getItems({
+        kinds: sessionFilters?.kinds,
+        started: sessionFilters?.started,
         libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
         genres: sessionFilters?.genres,
         excludedGenres: sessionFilters?.excludedGenres,
@@ -299,11 +323,9 @@ export class MediaService {
         excludedThemes: sessionFilters?.excludedThemes,
         tmdbLanguages: sessionFilters?.tmdbLanguages,
         unplayedOnly: sessionFilters?.unplayedOnly,
-        mediaType: sessionFilters?.mediaType,
-        providerFilter: sessionFilters?.providerFilter,
         limit: requestLimit,
         offset: effectiveOffset + scanOffset,
-      });
+      }, auth);
 
       if (fetchedItems.length === 0) {
         exhausted = true;
@@ -319,6 +341,7 @@ export class MediaService {
 
       let filtered = this.applyClientFilters(fetchedItems, sessionFilters);
       filtered = filtered.filter(item => !excludeIds.has(item.Id));
+      filtered = this.filterBySeriesStatus(filtered, sessionFilters);
       items.push(...filtered);
 
       if (hasExclusionFilters) {
@@ -372,7 +395,7 @@ export class MediaService {
   }
 
   private static async getDeterministicRandomItems(
-    sessionCode: string,
+    scope: { cacheKey: string; seed: string },
     sessionFilters: Filters | null,
     auth: any,
     provider: any,
@@ -381,22 +404,17 @@ export class MediaService {
     watchProviders: string[] | undefined,
     watchRegion: string,
     page: number,
-    limit: number
+    limit: number,
+    hybrid: boolean = false
   ): Promise<{ items: MediaItem[]; hasMore: boolean }> {
-    // Get session for random seed
-    const session = await db.query.sessions.findFirst({
-      where: eq(sessions.code, sessionCode)
-    });
+    const randomSeed = scope.seed;
+    // Hybrid decks must not collide with pure-provider cache entries
+    const cacheProvider = hybrid ? "hybrid" : auth.provider;
 
-    if (!session) {
-      throw new Error("Session not found");
-    }
-
-    // Use session's random seed, fallback to code if not present (backwards compatibility)
-    const randomSeed = session.randomSeed || sessionCode;
-
-    // Build filter object for cache key
-    const filterKey = {
+    // The deck shape (kinds/deckMode/showUnit/status/started/sortBy) is part of the
+    // key: without it, switching Movies → Shows inside the 20-minute TTL served the
+    // previous mode's deck from cache.
+    const filterKey = deckFiltersKey(sessionFilters, {
       libraries: includedLibraries,
       genres: sessionFilters?.genres,
       excludedGenres: sessionFilters?.excludedGenres,
@@ -411,23 +429,23 @@ export class MediaService {
       excludedThemes: sessionFilters?.excludedThemes,
       tmdbLanguages: sessionFilters?.tmdbLanguages,
       unplayedOnly: sessionFilters?.unplayedOnly,
-        mediaType: sessionFilters?.mediaType,
-    };
+    });
 
     // Check cache first
-    const filtersHash = this.generateFiltersHash(filterKey);
-    let cached = deckCache.getCachedDeck(sessionCode, auth.provider, filterKey);
+    const filtersHash = filtersFingerprint(filterKey);
+    let cached = deckCache.getCachedDeck(scope.cacheKey, cacheProvider, filterKey);
 
     if (!cached) {
       // Build the full deck by fetching all items
-      logger.info(`Building deterministic deck for session ${sessionCode} with seed ${randomSeed}`);
+      logger.info(`Building deterministic deck for ${scope.cacheKey} with seed ${randomSeed}`);
       const allItems = await this.fetchAllItemsForDeck(
         provider,
         auth,
         includedLibraries,
         sessionFilters,
         watchProviders,
-        watchRegion
+        watchRegion,
+        hybrid
       );
 
       // Filter out any undefined/null items
@@ -453,9 +471,9 @@ export class MediaService {
         itemsById.set(item.Id, item);
       }
       if (invalidCount > 0) {
-        logger.warn(`Filtered ${invalidCount} invalid items while building deck for session ${sessionCode}`);
+        logger.warn(`Filtered ${invalidCount} invalid items while building deck for ${scope.cacheKey}`);
       }
-      deckCache.setCachedDeck(sessionCode, auth.provider, filterKey, orderedIds, itemsById);
+      deckCache.setCachedDeck(scope.cacheKey, cacheProvider, filterKey, orderedIds, itemsById);
 
       cached = { orderedIds, itemsById };
       logger.info(`Deck built with ${orderedIds.length} items`);
@@ -463,8 +481,8 @@ export class MediaService {
 
     // Get paginated results excluding already swiped items
     const result = deckCache.getPaginatedItems(
-      sessionCode,
-      auth.provider,
+      scope.cacheKey,
+      cacheProvider,
       filterKey,
       excludeIds,
       page,
@@ -476,9 +494,12 @@ export class MediaService {
       return { items: [], hasMore: false };
     }
 
-    // Load blur data for first item
+    // Load blur data for first item (hybrid decks mix tmdb:-prefixed ids)
     if (result.items.length > 0) {
-      result.items[0].BlurDataURL = await provider.getBlurDataUrl(result.items[0].Id, "Primary", auth);
+      const first = result.items[0];
+      const { providerType } = resolveItemSource(first.Id, auth.provider);
+      const blurProvider = providerType === auth.provider ? provider : getMediaProvider(providerType);
+      first.BlurDataURL = await blurProvider.getBlurDataUrl(detailsIdFor(first.Id, providerType), "Primary", auth);
     }
 
     return {
@@ -487,50 +508,36 @@ export class MediaService {
     };
   }
 
-  private static generateFiltersHash(filters: Record<string, any>): string {
-    const sorted = Object.entries(filters)
-      .filter(([, value]) => value !== undefined && value !== null)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, value]) => `${key}:${JSON.stringify(value)}`)
-      .join('|');
-    
-    let hash = 0;
-    for (let i = 0; i < sorted.length; i++) {
-      const char = sorted.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash;
-    }
-    return Math.abs(hash).toString(36);
-  }
-
   private static async fetchAllItemsForDeck(
     provider: any,
     auth: any,
     includedLibraries: string[],
     sessionFilters: Filters | null,
     watchProviders: string[] | undefined,
-    watchRegion: string
+    watchRegion: string,
+    hybrid: boolean = false
   ): Promise<MediaItem[]> {
     const providerName = auth.provider as ProviderType;
     const allItems: MediaItem[] = [];
-    logger.info(`[fetchAllItemsForDeck] sessionFilters.mediaType: '${sessionFilters?.mediaType}'`);
+
+    if (hybrid) {
+      return HybridDeckService.fetchAllHybridItems({
+        tmdbProvider: getMediaProvider(ProviderType.TMDB),
+        auth,
+        sessionFilters,
+        watchProviders: watchProviders || [],
+        watchRegion,
+        fetchLibraryItems: () =>
+          this.fetchAllJellyfinEmbyItems(provider, auth, includedLibraries, sessionFilters, undefined, watchRegion),
+      });
+    }
 
     // Provider-specific fetching strategies
     if (providerName === ProviderType.JELLYFIN || providerName === ProviderType.EMBY) {
-      const shouldFetchBase = sessionFilters?.providerFilter !== "tmdb";
-      const shouldFetchTmdb = sessionFilters?.providerFilter !== "library" && sessionFilters?.mediaType !== "tv";
-
-      const [baseItems, tmdbItems] = await Promise.all([
-        shouldFetchBase ? this.fetchAllJellyfinEmbyItems(provider, auth, includedLibraries, sessionFilters, watchProviders, watchRegion) : Promise.resolve([]),
-        shouldFetchTmdb ? (
-          this.fetchAllTMDBItems(getMediaProvider(ProviderType.TMDB), auth, sessionFilters, watchProviders, watchRegion)
-        ) : Promise.resolve([])
-      ]);
-      return this.mergeAndResolveItems(baseItems, tmdbItems);
+      return this.fetchAllJellyfinEmbyItems(provider, auth, includedLibraries, sessionFilters, watchProviders, watchRegion);
     } else if (providerName === ProviderType.PLEX) {
       return this.fetchAllPlexItems(provider, auth, includedLibraries, sessionFilters);
     } else if (providerName === ProviderType.TMDB) {
-      logger.info(`[fetchAllItemsForDeck] CALLING TMDB ITEMS (provider is TMDB)!`);
       return this.fetchAllTMDBItems(provider, auth, sessionFilters, watchProviders, watchRegion);
     }
 
@@ -550,10 +557,17 @@ export class MediaService {
     const batchSize = 100;
     let offset = 0;
     let hasMore = true;
-    const maxItems = 10000; // Safety limit
+    const maxItems = DECK_SHORTLIST;
+    // An explicit sort is a promise to the user; without one the shortlist is
+    // drawn at random by the server so it is not the first 800 titles by name.
+    const explicitSort = sessionFilters?.sortBy;
 
     // Get libraries to fetch from
-    const libraries = includedLibraries;
+    let libraries = includedLibraries;
+    if (libraries.length === 0) {
+      const availableLibraries = await provider.getLibraries(auth);
+      libraries = availableLibraries.map((lib: any) => lib.Id);
+    }
 
     // Fetch from each library
     for (const libraryId of libraries) {
@@ -562,7 +576,10 @@ export class MediaService {
 
       while (hasMore && allItems.length < maxItems) {
         try {
+          const pageSize = explicitSort ? batchSize : Math.max(1, maxItems - allItems.length);
           const items = await provider.getItems({
+            kinds: deckFetchKinds(sessionFilters),
+            started: sessionFilters?.started,
             libraries: [libraryId],
             genres: sessionFilters?.genres,
             excludedGenres: sessionFilters?.excludedGenres,
@@ -577,9 +594,8 @@ export class MediaService {
             excludedThemes: sessionFilters?.excludedThemes,
             tmdbLanguages: sessionFilters?.tmdbLanguages,
             unplayedOnly: sessionFilters?.unplayedOnly,
-        mediaType: sessionFilters?.mediaType,
-            sortBy: "SortName", // Use consistent sort for fetching
-            limit: batchSize,
+            sortBy: explicitSort || "Random",
+            limit: pageSize,
             offset,
           }, auth);
 
@@ -595,8 +611,10 @@ export class MediaService {
             }
           }
 
-          offset += batchSize;
-          hasMore = items.length === batchSize;
+          offset += items.length;
+          // A random order cannot be paged: the next request draws a different
+          // random set, so it would repeat rows this one already returned.
+          hasMore = explicitSort ? items.length === pageSize : false;
         } catch (error) {
           logger.error("Error fetching items for deck:", error);
           hasMore = false;
@@ -605,6 +623,20 @@ export class MediaService {
     }
 
     return allItems;
+  }
+
+  /**
+   * Library collection types a deck may read. Movies-only (the pre-2.0 shape)
+   * stays the default so an old filter object behaves exactly as before.
+   */
+  private static libraryCollectionTypes(sessionFilters: Filters | null): Set<string> {
+    const kinds = sessionFilters?.kinds?.length ? sessionFilters.kinds : ["movie" as const];
+    const types = new Set<string>();
+    for (const kind of kinds) {
+      if (kind === "movie") types.add("movies");
+      else if (kind === "series" || kind === "episode") types.add("tvshows");
+    }
+    return types;
   }
 
   private static async fetchAllPlexItems(
@@ -617,13 +649,22 @@ export class MediaService {
     const seenIds = new Set<string>();
 
     // Get libraries to fetch from
-    const libraries = includedLibraries;
+    let libraries = includedLibraries;
+    if (libraries.length === 0) {
+      const collectionTypes = this.libraryCollectionTypes(sessionFilters);
+      const availableLibraries = await provider.getLibraries(auth);
+      libraries = availableLibraries
+        .filter((lib: any) => collectionTypes.has(lib.CollectionType))
+        .map((lib: any) => lib.Id);
+    }
 
     // Fetch from each library section
     for (const libraryId of libraries) {
       try {
         // Plex doesn't support pagination well in the same way, so fetch larger batches
         const items = await provider.getItems({
+          kinds: deckFetchKinds(sessionFilters),
+          started: sessionFilters?.started,
           libraries: [libraryId],
           genres: sessionFilters?.genres,
           excludedGenres: sessionFilters?.excludedGenres,
@@ -636,7 +677,6 @@ export class MediaService {
           excludedThemes: sessionFilters?.excludedThemes,
           tmdbLanguages: sessionFilters?.tmdbLanguages,
           unplayedOnly: sessionFilters?.unplayedOnly,
-        mediaType: sessionFilters?.mediaType,
           limit: 1000, // Fetch large batch
           offset: 0,
         }, auth);
@@ -673,6 +713,8 @@ export class MediaService {
     for (let page = 1; page <= maxPages; page++) {
       try {
         const items = await provider.getItems({
+          kinds: deckFetchKinds(sessionFilters),
+          started: sessionFilters?.started,
           genres: sessionFilters?.genres,
           excludedGenres: sessionFilters?.excludedGenres,
           years: (sessionFilters?.yearRange && sessionFilters.yearRange[0] !== undefined && sessionFilters.yearRange[1] !== undefined) ? Array.from({ length: sessionFilters.yearRange[1] - sessionFilters.yearRange[0] + 1 }, (_, i) => sessionFilters.yearRange![0] + i) : undefined,
@@ -714,7 +756,26 @@ export class MediaService {
     return allItems;
   }
 
-  private static async getSoloItems(sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number) {
+  private static async getSoloItems(sessionFilters: Filters | null, auth: any, provider: any, excludeIds: Set<string>, includedLibraries: string[], watchProviders: string[] | undefined, watchRegion: string, page: number, limit: number, effectiveOffset: number, hybrid: boolean = false) {
+    // Hybrid solo decks use the deterministic path with a stable per-user
+    // scope: the deck order stays consistent across reloads and pagination.
+    if (hybrid) {
+      const soloScope = `solo:${auth.userId || "user"}`;
+      return this.getDeterministicRandomItems(
+        { cacheKey: soloScope, seed: soloScope },
+        sessionFilters,
+        auth,
+        provider,
+        excludeIds,
+        includedLibraries,
+        watchProviders,
+        watchRegion,
+        page,
+        limit,
+        true
+      );
+    }
+
     const soloYears = sessionFilters?.yearRange ? Array.from({ length: (sessionFilters.yearRange[1] ?? 2025) - (sessionFilters.yearRange[0] ?? 1900) + 1 }, (_, i) => (sessionFilters.yearRange?.[0] ?? 1900) + i) : undefined;
     
     // If we have filters but the provider might not support them all (like Plex), 
@@ -755,7 +816,9 @@ export class MediaService {
           provider: auth.provider,
         });
       }
-      fetchedItems = await this.getMixedProviderItems(provider, auth, {
+      fetchedItems = await provider.getItems({
+        kinds: sessionFilters?.kinds,
+        started: sessionFilters?.started,
         libraries: includedLibraries.length > 0 ? includedLibraries : undefined,
         genres: sessionFilters?.genres,
         excludedGenres: sessionFilters?.excludedGenres,
@@ -771,11 +834,9 @@ export class MediaService {
         excludedThemes: sessionFilters?.excludedThemes,
         tmdbLanguages: sessionFilters?.tmdbLanguages,
         unplayedOnly: sessionFilters?.unplayedOnly !== undefined ? sessionFilters.unplayedOnly : true,
-        mediaType: sessionFilters?.mediaType,
-        providerFilter: sessionFilters?.providerFilter,
         limit: requestLimit,
         offset: effectiveOffset + scanOffset
-      });
+      }, auth);
       
       if (fetchedItems.length === 0) {
         exhausted = true;
@@ -791,6 +852,7 @@ export class MediaService {
 
       let filtered = this.applyClientFilters(fetchedItems, sessionFilters);
       filtered = filtered.filter(item => !excludeIds.has(item.Id));
+      filtered = this.filterBySeriesStatus(filtered, sessionFilters);
       items.push(...filtered);
 
       if (hasExclusionFilters) {
@@ -948,20 +1010,31 @@ export class MediaService {
     const auth = await AuthService.getEffectiveCredentials(session);
     const provider = getMediaProvider(auth.provider);
     if (provider.getRegions) return provider.getRegions(auth);
+
+    // Hybrid-capable library providers get their regions from TMDB
+    const activeProvider = auth.provider || session.user.provider || ProviderType.JELLYFIN;
+    if (this.isHybridCapable(activeProvider)) {
+      const tmdbProvider = getMediaProvider(ProviderType.TMDB);
+      if (tmdbProvider.getRegions) return tmdbProvider.getRegions(auth);
+    }
     return [];
   }
 
   static async getWatchProviders(session: SessionData, region: string, sessionCode?: string | null, wantAll?: boolean) {
     const auth = await AuthService.getEffectiveCredentials(session);
-    const provider = getMediaProvider(auth.provider);
     const activeProvider = auth.provider || session.user.provider || ProviderType.JELLYFIN;
 
-    if (activeProvider !== ProviderType.TMDB) {
+    if (activeProvider !== ProviderType.TMDB && !this.isHybridCapable(activeProvider)) {
       return { providers: [] };
     }
 
+    // Hybrid-capable library providers fetch the streaming catalog metadata from TMDB
+    const provider = activeProvider === ProviderType.TMDB
+      ? getMediaProvider(auth.provider)
+      : getMediaProvider(ProviderType.TMDB);
+
     if (!provider.getWatchProviders) return { providers: [] };
-    
+
     const allProviders = await provider.getWatchProviders(region, auth);
     const { POPULAR_TMDB_WATCH_PROVIDER_NAMES } = await import("@/lib/constants");
     const popularNames = POPULAR_TMDB_WATCH_PROVIDER_NAMES.map((name) => name.toLowerCase());
@@ -979,7 +1052,7 @@ export class MediaService {
       return a.Name.localeCompare(b.Name);
     });
 
-    let memberSelections: Record<string, string[]> = {};
+    const memberSelections: Record<string, string[]> = {};
     let members: { externalUserId: string, externalUserName: string }[] = [];
     let accumulatedProviderIds: string[] = [];
 

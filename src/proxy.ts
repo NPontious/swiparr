@@ -4,6 +4,7 @@ import { getIronSession } from "iron-session";
 import { getSessionOptions } from "@/lib/session";
 import { SessionData } from "@/types";
 import { config as appConfig } from "@/lib/config";
+import { LEGACY_SESSION_COOKIE, SESSION_COOKIE } from "@/lib/constants";
 
 export async function proxy(request: NextRequest) {
   const { search } = request.nextUrl;
@@ -63,13 +64,33 @@ export async function proxy(request: NextRequest) {
   ].join("; ");
   response.headers.set("Content-Security-Policy", csp);
 
+  // The Messer UI sink is a build artifact, not a user surface: open in dev, and in production only
+  // when MESSER_SINK_PUBLIC=1 (used by `messer check` against a deployed build).
+  const sinkIsPublic =
+    pathname === "/ui" && (process.env.NODE_ENV !== "production" || process.env.MESSER_SINK_PUBLIC === "1");
+
   // Define public paths
   const isPublicPath =
+    sinkIsPublic ||
     pathname === "/login" ||
+    // Dev-only session minter: it IS the login. 404s by itself unless the
+    // launcher set DEV_IMPERSONATE, so only treat it as public in that mode.
+    // (Inline check: importing the identities module would pull node:fs into
+    // the proxy runtime.)
+    (pathname === "/api/dev/impersonate" &&
+      process.env.DEV_IMPERSONATE === "1" &&
+      process.env.NODE_ENV !== "production") ||
     pathname.startsWith("/api/auth") ||
+    // The agent API authenticates with a bearer token inside its own handlers, not
+    // with the cookie session. This is a pass-through, not a public surface: every
+    // /api/v1 handler starts with an agentRoute() that rejects a missing token.
+    pathname === "/api/v1" ||
+    pathname.startsWith("/api/v1/") ||
     pathname.startsWith("/api/og") ||
     pathname.startsWith("/opengraph-image") ||
     pathname.startsWith("/api/health") ||
+    pathname === "/healthz" ||
+    pathname === "/readyz" ||
     pathname.startsWith("/_next") ||
     pathname.includes("favicon.ico") ||
     pathname.includes("manifest.json") ||
@@ -79,6 +100,23 @@ export async function proxy(request: NextRequest) {
 
   if (isPublicPath) {
     return response;
+  }
+
+  // The session cookie was renamed at 2.0. A browser that still holds the old name is copied onto
+  // the new one here — same sealed value, same secret — so the rebrand logs nobody out.
+  const legacySession = request.cookies.get(LEGACY_SESSION_COOKIE)?.value;
+  if (legacySession && !request.cookies.get(SESSION_COOKIE)?.value) {
+    request.cookies.set(SESSION_COOKIE, legacySession);
+    response.cookies.set({
+      name: SESSION_COOKIE,
+      value: legacySession,
+      httpOnly: true,
+      sameSite: "lax",
+      secure: appConfig.auth.secureCookies || appConfig.app.appPublicUrl?.startsWith("https://"),
+      path: basePath || "/",
+      maxAge: 60 * 60 * 24 * 14,
+    });
+    response.cookies.delete(LEGACY_SESSION_COOKIE);
   }
 
   const session = await getIronSession<SessionData>(request, response, await getSessionOptions());
@@ -129,6 +167,8 @@ export async function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
+    // Health/readiness are matched (they are pages, not API routes) and answered
+    // by the public-path branch above.
     // App pages except Next internals and static assets.
     "/((?!_next/static|_next/image|favicon.ico|manifest.json|manifest.webmanifest|sw.js|.*\\.(?:png|svg|ico|jpg|jpeg|gif|webp|avif|css|js|map|txt|xml)$).*)",
     // API routes except explicitly public auth/health/og endpoints.
