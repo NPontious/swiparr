@@ -24,11 +24,9 @@ import { cn } from "@/lib/utils";
 import { useMovieDetails } from "@/hooks/api/use-movie-detail";
 import { useMovieActions } from "@/hooks/use-movie-actions";
 import { QUERY_KEYS } from "@/hooks/api/query-keys";
-import { TMDB_MOVIE_BASE_URL } from "@/lib/constants";
 import { getLanguageLabel } from "@/lib/language";
-import { detailsServerUrl, getProviderDetailsUrl } from "@/lib/provider-links";
-import { ProviderType } from "@/lib/providers/types";
-import { isTmdbSourcedId, resolveItemSource } from "@/lib/providers/item-source";
+import { detailsServerUrl, getArrAddLink, getProviderDetailsUrl, getTmdbExternalUrl } from "@/lib/provider-links";
+import { isTmdbSourcedId } from "@/lib/providers/item-source";
 import { SeriesDetailSection } from "@/components/shows/SeriesDetailSection";
 import { FoldableList } from "@/components/ui/foldable-list";
 
@@ -88,7 +86,7 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
     includeUserState: true
   });
 
-  const { serverPublicUrl: runtimeServerUrl, capabilities: runtimeCapabilities, provider: runtimeProvider } = useRuntimeConfig();
+  const { serverPublicUrl: runtimeServerUrl, capabilities: runtimeCapabilities, provider: runtimeProvider, radarrUrl, sonarrUrl } = useRuntimeConfig();
   const { data: sessionStatus } = useSession({ enabled: !!movieId });
   const capabilities = sessionStatus?.capabilities || runtimeCapabilities;
   const activeProvider = sessionStatus?.provider || runtimeProvider;
@@ -104,7 +102,10 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
   const languageLabel = getLanguageLabel(movie?.Language);
   // Hybrid decks contain tmdb:-prefixed streaming-only items: no play link, no watchlist
   const isStreamingOnly = !!movie && isTmdbSourcedId(movie.Id);
-  const tmdbLinkId = movie ? resolveItemSource(movie.Id).externalId : "";
+  const arrLink = !isGuest && movie
+    ? getArrAddLink({ item: movie, activeProvider, radarrUrl, sonarrUrl })
+    : null;
+  const tmdbExternalUrl = movie ? getTmdbExternalUrl(movie) : "";
 
   const ratingSource = movie?.CommunityRatingSource?.toLowerCase();
   const isRottenTomatoes = ratingSource?.includes("rottentomatoes") || ratingSource?.includes("tomato");
@@ -164,16 +165,30 @@ export function MovieDetailView({ movieId, onClose, showLikedBy = true, sessionC
                       </Button>
                     </Link>
                   ) : (
-                    <Link
-                      href={`${TMDB_MOVIE_BASE_URL}/${tmdbLinkId}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-32"
-                    >
-                      <Button className="w-32" size="lg">
-                        <ArrowSquareOut className="w-4 h-4 mr-2" /> See more
-                      </Button>
-                    </Link>
+                    <>
+                      {arrLink && (
+                        <Link
+                          href={arrLink.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="w-32"
+                        >
+                          <Button className="w-32" size="lg" title={arrLink.label}>
+                            <Bookmark className="w-4 h-4 mr-2" /> Add
+                          </Button>
+                        </Link>
+                      )}
+                      <Link
+                        href={tmdbExternalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-32"
+                      >
+                        <Button className="w-32" size="lg" variant={arrLink ? "secondary" : "default"}>
+                          <ArrowSquareOut className="w-4 h-4 mr-2" /> See more
+                        </Button>
+                      </Link>
+                    </>
                   )}
                   {!isGuest && capabilities.hasAuth && capabilities.hasWatchlist && !isStreamingOnly && (
                     <Button
