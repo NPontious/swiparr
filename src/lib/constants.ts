@@ -6,7 +6,7 @@ export const SETTINGS_STORAGE_KEY = "messer-swipe-settings";
 export const LEGACY_SETTINGS_STORAGE_KEY = "swiparr-settings"; // migrated in lib/settings.ts
 export const SSE_LEADER_CHANNEL = "messer-swipe:sse-leader";
 
-export const GITHUB_REPO = "jakobbjelver/messer-swipe";
+export const GITHUB_REPO = "NPontious/swiparr";
 export const GITHUB_API_URL = `https://api.github.com/repos/${GITHUB_REPO}`;
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const SUPPORT_URL = "https://buymeacoffee.com/jakobbjelver";
@@ -96,6 +96,7 @@ export const POPULAR_LANGUAGE_CODES = [
 ];
 
 export const TMDB_MOVIE_BASE_URL = "https://www.themoviedb.org/movie";
+export const TMDB_TV_BASE_URL = "https://www.themoviedb.org/tv";
 
 export const DEFAULT_TMDB_REGION = "SE";
 

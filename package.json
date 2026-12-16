@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jakobbjelver/messer-swipe.git"
+    "url": "https://github.com/NPontious/swiparr.git"
   },
   "type": "module",
   "scripts": {
@@ -24,7 +24,7 @@
     "e2e:deck": "node e2e/deck.mjs",
     "e2e:session": "node e2e/session.mjs",
     "e2e:live": "node e2e/live.mjs",
-    "test:cli": "node --test bin/test/"
+    "test:cli": "node --test \"bin/test/*.test.mjs\""
   },
   "engines": {
     "node": ">=24"

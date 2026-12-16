@@ -6,7 +6,7 @@
 
 **Swipe on what to watch next, alone or with a group.**
 
-`MIT` · `Next` · `SQLite` · `v2.7.0` · `ghcr.io/jakobbjelver/messer-swipe`
+`MIT` · `Next` · `SQLite` · `v2.7.0` · `ghcr.io/npontious/swiparr`
 <!-- /messer:hero -->
 
 Swipe turns "what should we watch?" into a deck everyone can agree on. One person creates a session, the
@@ -26,7 +26,7 @@ docker run -d \
   -v "$PWD/messer-swipe-data:/app/data" \
   -e PROVIDER=jellyfin \
   -e JELLYFIN_URL=http://your-jellyfin:8096 \
-  ghcr.io/jakobbjelver/messer-swipe:latest
+  ghcr.io/npontious/swiparr:latest
 ```
 
 Then open `http://localhost:4321`. Or build it yourself: `npm ci && npm run build && npm start` after
@@ -37,7 +37,7 @@ you run more than one replica. For HTTPS set `USE_SECURE_COOKIES=true` and `APP_
 hostname that serves the app — it drives canonical URLs, the OG image, `robots.txt` and secure cookies.
 
 A hosted demo runs at **[swipe.messer.wtf](https://swipe.messer.wtf)** in TMDB mode. One-click deploy to
-Vercel: [clone with the Turso integration](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fjakobbjelver%2Fmesser-swipe&env=PROVIDER,TMDB_ACCESS_TOKEN,USE_SECURE_COOKIES&envDefaults=%7B%22PROVIDER%22%3A%22tmdb%22%2C%22USE_SECURE_COOKIES%22%3A%22true%22%7D&project-name=messer-swipe).
+Vercel: [clone with the Turso integration](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FNPontious%2Fswiparr&env=PROVIDER,TMDB_ACCESS_TOKEN,USE_SECURE_COOKIES&envDefaults=%7B%22PROVIDER%22%3A%22tmdb%22%2C%22USE_SECURE_COOKIES%22%3A%22true%22%7D&project-name=swiparr).
 
 ## What it does
 
