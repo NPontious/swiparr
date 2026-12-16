@@ -20,6 +20,8 @@ export interface RuntimeConfig {
   enableDebug: boolean;
   tmdbDefaultRegion: string;
   useStaticFilters: boolean;
+  radarrUrl?: string;
+  sonarrUrl?: string;
   /** Largest poster width a client may ask for (issue #94). */
   maxImageWidth: number;
   /** `HIDE_PASSWORD_LOGIN`: the login view asks `passwordFormHidden()` whether it may obey. */
@@ -86,6 +88,8 @@ export function getRuntimeConfig(overrides?: Partial<RuntimeConfig>): RuntimeCon
     enableDebug: config.ENABLE_DEBUG,
     tmdbDefaultRegion: config.TMDB_DEFAULT_REGION || DEFAULT_TMDB_REGION,
     useStaticFilters: config.USE_STATIC_FILTERS,
+    radarrUrl: config.RADARR_URL || undefined,
+    sonarrUrl: config.SONARR_URL || undefined,
     maxImageWidth: config.images.maxWidth,
     hidePasswordLogin: config.auth.hidePasswordLogin,
     providerUrls: {
